@@ -185,6 +185,7 @@ from inspect_ai.tool._mcp._remote import (
     redact_anthropic_sdk_debug_log,
 )
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
+from inspect_ai.tool._tools._web_search._web_search import EXTERNAL_PROVIDERS
 from inspect_ai.util._json import (
     JSON_SCHEMA_EXTENDED_FIELDS,
     json_schema_dump,
@@ -1603,9 +1604,7 @@ class AnthropicAPI(ModelAPI):
                     "fallback_models is not supported with the Anthropic "
                     "Batches API and will be ignored.",
                 )
-            elif self.is_claude_haiku_5_5_or_later():
-                # Haiku 5.5 publishes no allowed_fallback_models and rejects
-                # the `fallbacks` param with a 400
+            elif not self.supports_fallbacks():
                 warn_once(
                     logger,
                     f"fallback_models is not supported by the model "
@@ -1916,6 +1915,23 @@ class AnthropicAPI(ModelAPI):
 
     def is_claude_4_8_or_later(self) -> bool:
         return self.is_claude_4_8() or self.is_claude_5() or self.is_claude_latest()
+
+    def supports_fallbacks(self) -> bool:
+        """Whether the model accepts the `fallbacks` param.
+
+        Only models that publish `allowed_fallback_models` do: Claude 5 and
+        later, except Sonnet 5 and Haiku 5.5. The others return a 400 for the
+        param (verified live on Opus 4.5, Haiku 4.5, Opus 4.6 to 4.8, Sonnet
+        4.6, Sonnet 5 and Haiku 5.5). A name that is not a Claude 3, 4 or 5
+        model (a new codename or major version) is assumed to accept it.
+        """
+        if self.is_claude_haiku_5_5_or_later():
+            return False
+        if self.is_claude_sonnet_5() and not self.is_claude_sonnet_5_5_or_later():
+            return False
+        return self.is_claude_5() or (
+            self.is_claude_latest() and not self.is_claude_4()
+        )
 
     # https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
     # Claude API and Claude Platform on AWS only; not Bedrock, Vertex, or Foundry.
@@ -2632,12 +2648,24 @@ class AnthropicAPI(ModelAPI):
             and "anthropic" in tool.options
             and (_supports_web_search(self.model_family()) or self.is_claude_frontier())
         ):
+            # Bedrock rejects the web search and web fetch tools with a 400
+            if self.is_bedrock():
+                if not any(name in tool.options for name in EXTERNAL_PROVIDERS):
+                    raise PrerequisiteError(
+                        "Anthropic's native web search is not available on "
+                        "Bedrock. Give web_search() an external provider to "
+                        "use there, e.g. web_search(['anthropic', 'tavily'])."
+                    )
+                warn_once(
+                    logger,
+                    "Anthropic's native web search is not available on Bedrock. "
+                    "The web_search tool will use its external search provider.",
+                )
+                return None
             # do we support dynamic filtering? (claude 4.6 and later; not
-            # available on vertex or bedrock)
+            # available on vertex)
             # https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering
-            web_search_filtering = self.is_claude_frontier() and not (
-                self.is_vertex() or self.is_bedrock()
-            )
+            web_search_filtering = self.is_claude_frontier() and not self.is_vertex()
             return _web_search_tool_params(
                 tool.options["anthropic"], web_search_filtering
             )
@@ -5490,11 +5518,9 @@ def _warn_refusal_without_fallback(
     """Suggest fallback_models when a rescuable classifier refusal occurs.
 
     Fires only when fallback could actually have been used: fallback_models
-    not configured, first-party non-batch API, and a Claude 5+ requested model
-    (the `fallbacks` param is only accepted for models publishing
-    allowed_fallback_models -- Opus 4.7/4.8 emit the same refusal stop_details
-    but cannot fall back, and Haiku 5.5 publishes an empty list and rejects
-    the param).
+    not configured, first-party non-batch API, and a requested model that
+    accepts the `fallbacks` param (Opus 4.7/4.8 emit the same refusal
+    stop_details but cannot fall back).
     """
     if config.fallback_models:
         return
@@ -5502,9 +5528,7 @@ def _warn_refusal_without_fallback(
         return
     if normalized_batch_config(config.batch):
         return
-    if not (api.is_claude_5() or api.is_claude_latest()):
-        return
-    if api.is_claude_haiku_5_5_or_later():
+    if not api.supports_fallbacks():
         return
     # classifier refusal (stop_details.type == "refusal") distinguishes
     # rescuable safety-classifier declines from other content_filter stops
