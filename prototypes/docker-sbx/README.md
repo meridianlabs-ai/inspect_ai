@@ -15,6 +15,78 @@ PYTHONPATH=. uv run --project ../.. --locked python -m pytest test_provider.py
 `bench.py` runs the same workload on `docker` and `docker-sbx`; see
 [Testing on macOS](#testing-on-macos) for the commands.
 
+## Summary: is sbx suitable?
+
+**Verdict, Linux only so far:** sbx is workable as an opt-in provider for evals that need
+allowlisted egress or that run capable agents on a laptop. It is not suitable as the
+default. The decision depends on the macOS test.
+
+**What it does better than the docker provider.** References are to the exposures in
+[the design note](../../design/docker-sandbox-security.md).
+
+- **Unexpected network access.** Egress is denied unless allowed, whatever the task's
+  Compose file says.
+  - A per-VM hostname allowlist is enforced by a proxy on the host, so root in the VM
+    cannot bypass it.
+  - HTTP rules also block domain fronting and POST.
+  - Tools that ignore the proxy settings get no egress at all, so the allowlist fails
+    closed.
+  - Host loopback services, cloud metadata, UDP and raw TCP are blocked.
+  - The docker provider cannot allowlist hosts without extra enforcement.
+- **Host files and Docker privileges.** The VM has no host share. A bind mount, the
+  Docker socket or `privileged` in a task's Compose file reaches the sample's VM, not the
+  workstation.
+- **Scope of a container escape.** An escape lands in a throwaway VM with its own kernel
+  and engine. This matters on macOS as well as Linux: an escape into Docker Desktop's VM
+  reaches `/Users` and the user's other containers.
+- **Workstation availability.** Each sample gets a hard CPU and memory budget, plus its
+  own kernel resources. Disk use is not capped as far as we know.
+- **Compatibility.** Compose runs unchanged inside the VM. A two-service eval with a
+  built image and a pinned image works, as do exec, files, users, timeouts and
+  cancellation.
+
+**What counts against it.**
+
+- **Security posture.** sbx is built for coding agents, not adversarial workloads.
+  Docker publishes no threat model, audit or bounty. It shipped VM-to-host escape-class
+  fixes in host-side services within the last three months (0.42.0, macOS). Releases are
+  frequent, the runtime is proprietary, and Docker sign-in is required.
+- **Machine-wide state.** Per-sandbox egress rules are added on top of the global
+  policy, so the provider needs the global policy to be deny-all with no grants. That
+  conflicts with anyone who also uses sbx day to day with the Balanced preset. Policy
+  profiles, which could have separated the two, come only from org governance.
+  - Risky host features (browser, clipboard, SSH agent forwarding, Remote Control) are
+    machine-wide settings. There are 62 settings and the number is growing. We refuse
+    only on the known-dangerous ones, so users must review new features themselves.
+  - Blocked requests show up as approval prompts. Users must ignore them, because
+    approving one widens egress mid-run.
+- **Behaviour built for interactive use.** VMs stop automatically 30s after the last
+  session ends. Detached mode prevents this, but VMs then survive a hard kill until
+  `inspect sandbox cleanup docker-sbx`.
+- **Allowlist limits.** HTTP rules allow GET and HEAD only, through the proxy only.
+  Hostname TCP rules would allow other methods but permit domain fronting.
+- **Cost.** Compared with the docker provider:
+  - Setup is about 10–14s per sample, against about 4s.
+  - Each exec is about 2–3× slower.
+  - Each sample uses about 1 GiB, which gives a default concurrency of 11 on this box.
+  - Images are built on the host engine and loaded into every VM.
+- **Gaps.**
+  - Host bind mounts are refused; copying the files in at sample start would fix this.
+  - There is no `connection()`, port publishing or `exec_remote`.
+  - macOS, Windows and org governance are untested.
+
+**Open questions:**
+
+- Does the macOS test match Linux on speed, memory, settings defaults and `docker save`?
+- Can the global deny-all requirement be avoided?
+- How common is domain fronting? This decides whether TCP rules are acceptable.
+- Should this be an extension package rather than core? The repo's contribution policy
+  says new providers default to extensions.
+
+Independently of sbx, default resource limits and refusing the Docker socket,
+`privileged` and host devices in the docker provider would address the availability and
+privilege exposures for every user.
+
 ## Setup on Linux (Ubuntu 24.04, done on this box)
 
 ```sh
