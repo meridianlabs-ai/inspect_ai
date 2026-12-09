@@ -1,0 +1,16 @@
+[project]
+name = "inspect-docker-sbx"
+version = "0.0.1"
+description = "Local prototype of a Docker Sandboxes provider for Inspect"
+requires-python = ">=3.11"
+dependencies = ["inspect-ai", "pyyaml"]
+
+[project.entry-points.inspect_ai]
+docker_sbx = "inspect_docker_sbx"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["inspect_docker_sbx"]

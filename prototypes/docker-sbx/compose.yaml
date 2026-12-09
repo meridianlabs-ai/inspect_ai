@@ -1,0 +1,31 @@
+# Two services in one Docker Sandboxes VM. Egress is granted to this sample's
+# VM only: HTTPS GET/HEAD to the hosts below, through the sandbox proxy.
+x-inspect-sbx:
+  allow: [pypi.org, files.pythonhosted.org]
+  cpus: 2
+  memory: 2g
+
+services:
+  agent:
+    x-default: true
+    build:
+      context: .
+      dockerfile: agent.Dockerfile
+    command: ["sleep", "infinity"]
+    init: true
+    mem_limit: 512m
+    pids_limit: 256
+
+  web_server:
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    command:
+      - /bin/sh
+      - -ec
+      - mkdir -p /srv && echo inspect-web > /srv/hello && exec python -m http.server 8000 --directory /srv
+    mem_limit: 256m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.build_opener(u.ProxyHandler({})).open('http://localhost:8000/hello', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
