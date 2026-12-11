@@ -11,6 +11,8 @@ updates it performs and how it fails on a conflict.
 import os
 import pathlib
 import re
+import shlex
+import shutil
 import subprocess
 from typing import Any
 
@@ -533,7 +535,9 @@ def test_sync_refuses_a_moved_tip_when_upstream_is_already_merged(
 ) -> None:
     # A `git` wrapper whose merge records a redundant merge commit with the
     # expected parents although meridian already contains upstream.
-    real_git = git("--exec-path", cwd=tmp_path, env=fixture.env) + "/git"
+    found = shutil.which("git", path=fixture.env["PATH"])
+    assert found is not None
+    real_git = shlex.quote(found)
     wrapper_dir = tmp_path / "wrapper"
     wrapper_dir.mkdir()
     wrapper = wrapper_dir / "git"
