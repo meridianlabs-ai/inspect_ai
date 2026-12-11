@@ -11,6 +11,8 @@ updates it performs and how it fails on a conflict.
 import os
 import pathlib
 import re
+import shlex
+import shutil
 import subprocess
 from typing import Any
 
@@ -161,9 +163,13 @@ def test_sync_step_authenticates_through_step_scoped_helper() -> None:
     assert "x-access-token" not in script and "extraheader" not in script
     pushes = re.findall(r"^\s*git push.*$", script, flags=re.MULTILINE)
     assert pushes == [
-        "git push origin refs/remotes/upstream/main:refs/heads/main",
-        "git push origin meridian",
-    ], "both pushes stay plain non-force ref updates"
+        'git push origin "${fetched}^{commit}:refs/heads/main"',
+        'git push origin "${tip}^{commit}:refs/heads/meridian"',
+    ], "both pushes stay plain non-force updates of fully named refs"
+    fetches = re.findall(r"^\s*git fetch.*$", script, flags=re.MULTILINE)
+    assert fetches == [
+        "git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main"
+    ]
 
 
 # --- credential helper ---
@@ -351,11 +357,14 @@ class Fixture:
     def ref(self, remote: pathlib.Path, branch: str) -> str:
         return git("rev-parse", f"refs/heads/{branch}", cwd=remote, env=self.env)
 
-    def run_sync_step(self) -> subprocess.CompletedProcess[str]:
+    def run_sync_step(
+        self, path_prefix: pathlib.Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
         """Run the sync step's script as the runner does (`bash -e`).
 
         The step's env is rendered and the hard-coded upstream URL redirected
-        to the local bare repository.
+        to the local bare repository. `path_prefix` puts a directory first on
+        PATH (for a `git` wrapper).
         """
         step = step_named(SYNC_STEP_NAME)
         script = self.work.parent / "step.sh"
@@ -367,6 +376,8 @@ class Fixture:
         env[f"GIT_CONFIG_KEY_{count}"] = f"url.{self.upstream}.insteadOf"
         env[f"GIT_CONFIG_VALUE_{count}"] = UPSTREAM_URL
         env["GIT_CONFIG_COUNT"] = str(count + 1)
+        if path_prefix is not None:
+            env["PATH"] = f"{path_prefix}{os.pathsep}{env['PATH']}"
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-e", str(script)],
             env=env,
@@ -394,6 +405,10 @@ def test_sync_fast_forwards_main_and_merges_meridian(fixture: Fixture) -> None:
         "rev-list", "--parents", "-n", "1", merged, cwd=fixture.origin, env=fixture.env
     ).split()[1:]
     assert set(parents) == {fixture.meridian_only, upstream_tip}
+    assert (
+        git("show", "-s", "--format=%s", merged, cwd=fixture.origin, env=fixture.env)
+        == "Merge remote-tracking branch 'upstream/main' into meridian"
+    )
     assert fixture.ref(fixture.upstream, "main") == upstream_tip, (
         "upstream is never pushed"
     )
@@ -427,4 +442,145 @@ def test_sync_refuses_a_non_fast_forward_main(fixture: Fixture) -> None:
     assert result.returncode != 0
     assert "non-fast-forward" in result.stderr or "rejected" in result.stderr
     assert fixture.ref(fixture.origin, "main") == stray, "main is never force-pushed"
+    assert fixture.ref(fixture.origin, "meridian") == fixture.meridian_only
+
+
+def test_sync_ignores_tags_named_like_the_branches(fixture: Fixture) -> None:
+    upstream_tip = fixture.advance_upstream("upstream.txt", "new upstream work\n")
+    git("tag", "upstream-only", upstream_tip, cwd=fixture.upstream, env=fixture.env)
+    # A commit that is neither upstream's nor meridian's, tagged with the
+    # short names the step must not resolve.
+    git("checkout", "-q", "--detach", fixture.base, cwd=fixture.work, env=fixture.env)
+    decoy = commit(fixture.work, fixture.env, "decoy.txt", "decoy\n", "decoy")
+    git("checkout", "-q", "meridian", cwd=fixture.work, env=fixture.env)
+    for name in ("upstream/main", "meridian"):
+        git("tag", name, decoy, cwd=fixture.work, env=fixture.env)
+
+    result = fixture.run_sync_step()
+
+    assert result.returncode == 0, result.stderr
+    assert fixture.ref(fixture.origin, "main") == upstream_tip
+    merged = fixture.ref(fixture.origin, "meridian")
+    parents = git(
+        "show", "-s", "--format=%P", merged, cwd=fixture.origin, env=fixture.env
+    ).split()
+    assert parents == [fixture.meridian_only, upstream_tip]
+    assert (
+        decoy
+        not in git("rev-list", merged, cwd=fixture.origin, env=fixture.env).split()
+    )
+    assert git("tag", "--list", cwd=fixture.origin, env=fixture.env) == ""
+    assert (
+        "upstream-only"
+        not in git("tag", "--list", cwd=fixture.work, env=fixture.env).split()
+    ), "upstream tags are not fetched"
+
+
+def test_sync_with_nothing_new_upstream_changes_nothing(fixture: Fixture) -> None:
+    result = fixture.run_sync_step()
+
+    assert result.returncode == 0, result.stderr
+    assert fixture.ref(fixture.origin, "main") == fixture.base
+    assert fixture.ref(fixture.origin, "meridian") == fixture.meridian_only
+
+
+def test_sync_fast_forwards_meridian_contained_in_upstream(fixture: Fixture) -> None:
+    git(
+        "push",
+        "-q",
+        str(fixture.upstream),
+        f"{fixture.meridian_only}:refs/heads/main",
+        cwd=fixture.work,
+        env=fixture.env,
+    )
+    upstream_tip = fixture.advance_upstream("upstream.txt", "new upstream work\n")
+
+    result = fixture.run_sync_step()
+
+    assert result.returncode == 0, result.stderr
+    assert fixture.ref(fixture.origin, "main") == upstream_tip
+    assert fixture.ref(fixture.origin, "meridian") == upstream_tip
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        pytest.param(
+            "git commit -q --allow-empty -m 'extra commit'", id="extra-commit"
+        ),
+        pytest.param(
+            "git update-ref HEAD"
+            " \"$(git commit-tree 'HEAD^{tree}' -p HEAD^2 -p HEAD^1 -m swapped)\"",
+            id="swapped-parents",
+        ),
+    ],
+)
+def test_sync_refuses_an_unexpected_meridian_tip(fixture: Fixture, hook: str) -> None:
+    upstream_tip = fixture.advance_upstream("upstream.txt", "new upstream work\n")
+    # A post-merge hook moves HEAD off the merge git made.
+    hook_file = fixture.work / ".git" / "hooks" / "post-merge"
+    hook_file.write_text(f"#!/bin/sh\nset -e\n{hook}\n")
+    hook_file.chmod(0o755)
+
+    result = fixture.run_sync_step()
+
+    assert result.returncode != 0
+    assert "refusing to push meridian" in result.stdout + result.stderr
+    assert fixture.ref(fixture.origin, "main") == upstream_tip
+    assert fixture.ref(fixture.origin, "meridian") == fixture.meridian_only
+
+
+def test_sync_refuses_a_moved_tip_when_upstream_is_already_merged(
+    fixture: Fixture, tmp_path: pathlib.Path
+) -> None:
+    # A `git` wrapper whose merge records a redundant merge commit with the
+    # expected parents although meridian already contains upstream.
+    found = shutil.which("git", path=fixture.env["PATH"])
+    assert found is not None
+    real_git = shlex.quote(found)
+    wrapper_dir = tmp_path / "wrapper"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        f"""#!/bin/sh
+if [ "$1" = merge ]; then
+  for last; do :; done
+  head="$({real_git} rev-parse HEAD)"
+  new="$({real_git} commit-tree 'HEAD^{{tree}}' -p "$head" -p "$last" -m redundant)"
+  exec {real_git} update-ref HEAD "$new"
+fi
+exec {real_git} "$@"
+"""
+    )
+    wrapper.chmod(0o755)
+
+    result = fixture.run_sync_step(path_prefix=wrapper_dir)
+
+    assert result.returncode != 0
+    assert "refusing to push meridian" in result.stdout + result.stderr
+    assert "already contains" in result.stdout + result.stderr
+    assert fixture.ref(fixture.origin, "main") == fixture.base
+    assert fixture.ref(fixture.origin, "meridian") == fixture.meridian_only
+
+
+def test_sync_refuses_a_checkout_off_the_meridian_branch(fixture: Fixture) -> None:
+    fixture.advance_upstream("upstream.txt", "new upstream work\n")
+    git("checkout", "-q", "--detach", "meridian", cwd=fixture.work, env=fixture.env)
+
+    result = fixture.run_sync_step()
+
+    assert result.returncode != 0
+    assert (
+        "expected the checkout on refs/heads/meridian" in result.stdout + result.stderr
+    )
+    assert (
+        git(
+            "for-each-ref",
+            "refs/remotes/upstream/",
+            cwd=fixture.work,
+            env=fixture.env,
+        )
+        == ""
+    ), "nothing is fetched"
+    assert fixture.ref(fixture.origin, "main") == fixture.base
     assert fixture.ref(fixture.origin, "meridian") == fixture.meridian_only

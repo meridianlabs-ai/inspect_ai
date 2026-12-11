@@ -53,6 +53,12 @@ jobs:
       # The App token reaches git only through this step's credential helper,
       # keyed to github.server_url so no other host is ever answered with it;
       # nothing is written to .git/config or a remote URL.
+      #
+      # The step names every ref it merges or pushes in full (a commit id or
+      # refs/...), never a short name that git would resolve. Before pushing
+      # `meridian` it checks that the new tip is the old tip (when that
+      # already contains upstream's commit), upstream's commit (fast-forward),
+      # or a merge whose parents are exactly those two, in that order.
       - name: Fast-forward main and merge into meridian
         env:
           GIT_TOKEN: ${{ steps.mint.outputs.token }}
@@ -65,10 +71,31 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/UKGovernmentBEIS/inspect_ai.git
-          git fetch upstream main
-          git push origin refs/remotes/upstream/main:refs/heads/main
-          git merge upstream/main --no-edit
-          git push origin meridian
+          head_ref="$(git symbolic-ref -q HEAD || true)"
+          if [ "$head_ref" != refs/heads/meridian ]; then
+            echo "::error::expected the checkout on refs/heads/meridian, found ${head_ref:-a detached HEAD}"
+            exit 1
+          fi
+          previous="$(git rev-parse --verify 'refs/heads/meridian^{commit}')"
+          git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
+          fetched="$(git rev-parse --verify 'refs/remotes/upstream/main^{commit}')"
+          git push origin "${fetched}^{commit}:refs/heads/main"
+          git merge --no-edit -m "Merge remote-tracking branch 'upstream/main' into meridian" "$fetched"
+          tip="$(git rev-parse --verify 'HEAD^{commit}')"
+          parents="$(git show -s --format=%P "$tip")"
+          if git merge-base --is-ancestor "$fetched" "$previous"; then
+            if [ "$tip" != "$previous" ]; then
+              echo "::error::refusing to push meridian: it already contains $fetched, but the tip moved from $previous to $tip"
+              exit 1
+            fi
+            echo "meridian already contains upstream main $fetched"
+          elif [ "$tip" = "$fetched" ] && git merge-base --is-ancestor "$previous" "$fetched"; then
+            echo "meridian fast-forwards to upstream main $fetched"
+          elif [ "$parents" != "$previous $fetched" ]; then
+            echo "::error::refusing to push meridian: $tip has parents '$parents', expected '$previous $fetched'"
+            exit 1
+          fi
+          git push origin "${tip}^{commit}:refs/heads/meridian"
 
       # Notify only on failure — the GitHub Slack app can't filter workflow
       # runs by conclusion, so success notifications are suppressed by posting
