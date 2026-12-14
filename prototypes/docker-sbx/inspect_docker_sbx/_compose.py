@@ -139,6 +139,9 @@ def read_settings(compose_file: str) -> SbxSettings:
     if not isinstance(specs, list):
         raise ValueError(f"{EXTENSION}.network must be a list of rules")
     network = tuple(_network_rule(spec, i) for i, spec in enumerate(specs))
+    # TODO: plain host rules allow domain fronting, any HTTP method and direct
+    # connections that skip the proxy. Investigate the ramifications and decide
+    # whether allow_domains should mean GET/HEAD HTTP rules instead.
     if "allow_domains" in ext:
         domains = _strings(ext["allow_domains"], f"{EXTENSION}.allow_domains")
         network = (NetworkRule("allow", domains), *network)
