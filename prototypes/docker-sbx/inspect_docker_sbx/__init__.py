@@ -93,7 +93,15 @@ async def host(*args: str, timeout: int = 600) -> str:
 
 async def check_global_policy() -> None:
     """Refuse to run unless the machine-wide sbx policy is deny-all with no grants."""
-    rules = (await sbx_json("policy", "ls"))["rules"]
+    try:
+        rules = (await sbx_json("policy", "ls"))["rules"]
+    except SbxError as ex:
+        if "not been initialized" in str(ex):
+            raise SbxError(
+                "The global Docker Sandboxes network policy has not been initialised. "
+                "Run `sbx policy init deny-all`."
+            ) from ex
+        raise
     if not has_global_deny_all(rules):
         raise SbxError(
             "The global Docker Sandboxes network policy is not deny-all. Per-sample "

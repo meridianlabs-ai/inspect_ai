@@ -207,6 +207,21 @@ async def test_permissive_global_policy_refused(
 
 
 @pytest.mark.anyio
+async def test_uninitialised_global_policy_names_the_fix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def sbx(*args: str, timeout: int = 120, input: str | None = None) -> str:
+        raise provider.SbxError(
+            "sbx policy ls --json: error: global network policy has not been "
+            "initialized  try: sbx policy init <allow-all|balanced|deny-all>"
+        )
+
+    monkeypatch.setattr(provider, "sbx", sbx)
+    with pytest.raises(provider.SbxError, match=r"Run `sbx policy init deny-all`\.$"):
+        await provider.check_global_policy()
+
+
+@pytest.mark.anyio
 async def test_cancel_during_create_removes_vm(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

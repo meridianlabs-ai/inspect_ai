@@ -17,9 +17,10 @@ PYTHONPATH=. uv run --project ../.. --locked python -m pytest test_provider.py
 
 ## Summary: is sbx suitable?
 
-**Verdict, Linux only so far:** sbx is workable as an opt-in provider for evals that need
-allowlisted egress or that run capable agents on a laptop. It is not suitable as the
-default. The decision depends on the macOS test.
+**Verdict, tested on Linux and macOS (Apple silicon):** sbx is workable as an opt-in
+provider for evals that need allowlisted egress or that run capable agents on a laptop.
+It is not suitable as the default. On macOS it behaved the same as on Linux, with similar
+cost (see [Results on macOS](#results-on-macos)).
 
 **What it does better than the docker provider.** References are to the exposures in
 [the design note](../../design/docker-sandbox-security.md).
@@ -62,7 +63,7 @@ default. The decision depends on the macOS test.
     approving one widens egress mid-run.
 - **Behaviour built for interactive use.** VMs stop automatically 30s after the last
   session ends. Detached mode prevents this, but VMs then survive a hard kill until
-  `inspect sandbox cleanup docker-sbx`.
+  cleanup (`python cleanup.py`).
 - **Allowlist limits.** HTTP rules allow GET and HEAD only, through the proxy only.
   Hostname TCP rules would allow other methods but permit domain fronting.
 - **Cost.** Compared with the docker provider:
@@ -73,11 +74,11 @@ default. The decision depends on the macOS test.
 - **Gaps.**
   - Host bind mounts are refused; copying the files in at sample start would fix this.
   - There is no `connection()`, port publishing or `exec_remote`.
-  - macOS, Windows and org governance are untested.
+  - Windows and org governance are untested.
 
 **Open questions:**
 
-- Does the macOS test match Linux on speed, memory, settings defaults and `docker save`?
+- What does the unmounted `host` virtio-fs share in each VM expose? See finding 9.
 - Can the global deny-all requirement be avoided?
 - How common is domain fronting? This decides whether TCP rules are acceptable.
 - Should this be an extension package rather than core? The repo's contribution policy
@@ -103,7 +104,8 @@ The user must be in the `kvm` group.
 
 ## Testing on macOS
 
-Not yet run. Docker supports Apple silicon on macOS 14 (Sonoma) or later. `sbx` runs
+Run once on 2026-12-09; see [Results on macOS](#results-on-macos). Docker supports
+Apple silicon on macOS 14 (Sonoma) or later. `sbx` runs
 without Docker Desktop, but this provider pulls and builds images on the host with
 `docker`, so the Mac also needs Docker Desktop (or another engine with the `docker`
 CLI).
@@ -116,7 +118,7 @@ brew trust docker/tap
 brew install docker/tap/sbx
 sbx version                     # record it; the provider needs 0.55.0 or later
 sbx login
-sbx policy ls                   # record what is there
+sbx policy ls                   # record it; on a fresh install it errors: not initialised
 sbx policy reset                # only if a preset is already set (see above)
 sbx policy init deny-all
 sbx settings ls --json > ~/sbx-settings-mac.json   # defaults, before any change
@@ -153,7 +155,7 @@ PYTHONPATH=. uv run --project ../.. --locked python bench.py logs/bench-*
 
 # 4. Interrupts. Ctrl-C during a 4-sample run: `sbx ls` should be empty afterwards.
 #    Then `kill -9` the inspect process during a run: VMs remain in `sbx ls`
-#    until `inspect sandbox cleanup docker-sbx`.
+#    until `PYTHONPATH=. uv run --project ../.. --locked python cleanup.py`.
 ```
 
 Record the following during the runs:
@@ -207,7 +209,13 @@ on port 443. pip also needs `files.pythonhosted.org`, where the wheels are serve
 1. Check `/dev/kvm`, `sbx` and `docker`, and require sbx 0.55.0 or later. That release
    keeps a sandbox's network blocked until its egress policy is installed, and fixes
    GHSA-h7m7-wfj3-cprf.
-2. Check host integrations (`inspect_docker_sbx/_host.py`).
+2. Read `sbx policy ls --json`. The provider refuses to run unless the
+   `default-deny-all` fallback is present and no network allow rule exists outside a
+   sandbox scope (global, kit or org). `sbx policy init deny-all` also creates a
+   `local-policy` with filesystem read and write allow rules for `**`, on Linux and
+   macOS. The provider ignores filesystem rules, because the VM is created without
+   mounts and `sbx inspect` must confirm that.
+3. Check host integrations (`inspect_docker_sbx/_host.py`).
    - **Settings:** a denylist of settings known to be dangerous for evals, reviewed
      against sbx 0.56.0. Each must be off: the browser, all clipboard settings,
      Claude-in-Chrome, Remote Control, SSH agent forwarding, plaintext secret
@@ -221,9 +229,6 @@ on port 443. pip also needs `files.pythonhosted.org`, where the wheels are serve
      plain image and command. No capabilities, mounts, credentials or environment.
 
    Settings and secrets are checked again before each VM is created.
-3. Read `sbx policy ls --json`. The provider refuses to run unless the
-   `default-deny-all` fallback is present and no allow rule exists outside a sandbox
-   scope (global, kit or org).
 4. Run `docker compose config`, `pull` and `build` on the **host** engine.
 5. Tag each image with a plain transfer tag and `docker save` them to one tarball.
 
@@ -266,8 +271,9 @@ Docker 29.10.1 and Compose v5.8.1.
   - `sbx rm`: about 0.4s.
   - End to end per sample: about 31–40s, against about 28s.
 - SIGINT mid-run removes every VM and rule. After SIGKILL the VMs keep running, because
-  they are detached, until `DockerSbx.cli_cleanup` (`inspect sandbox cleanup docker-sbx`)
-  removes them.
+  they are detached, until `cleanup.py` (`DockerSbx.cli_cleanup`) removes them.
+  `inspect sandbox cleanup docker-sbx` does not work while the prototype runs from source,
+  because the CLI finds providers only through installed packages.
 - With `-T idle=60` the solver waits 60s between commands. Both samples passed, and the
   daemon logged no auto-stop for either VM.
 - Machine-wide grant test: adding `sbx policy allow network example.org:443` (global)
@@ -289,6 +295,61 @@ cross-checks the host's `sbx policy log`.
 | Host browser-open endpoint | 403 |
 | 169.254.169.254 | connection refused |
 | Host log "allowed" list | only `pypi.org:443`, `files.pythonhosted.org:443` |
+
+## Results on macOS
+
+Run on 2026-12-09 at commit `0cd95ef65` by an agent on the Mac, following
+[Testing on macOS](#testing-on-macos).
+
+- **Machine:** macOS 27.2.1, Apple M3, 24 GiB, 8 cores.
+- **Software:** sbx 0.56.0 (Homebrew), Docker Desktop 4.99.0 (engine 29.9.3, containerd
+  image store), uv 0.13.9, Python 3.13.13.
+
+The results matched Linux:
+
+- **Evals:** smoke 2/2, 4 samples 4/4, and `idle=60` 2/2. Every probe check passed in
+  every sample.
+- **Detached mode:** no auto-stop during `idle=60`.
+- **Mounts:** `host_mounts` and `runtime_mounts` were empty.
+- **Interrupts:** SIGINT removed every VM. After SIGKILL the VMs survived until cleanup.
+- **Images:** `docker save` and `load` worked with Desktop's containerd image store.
+- **Settings:** a fresh install had the same 62 settings and the same defaults as Linux.
+  The provider refused until `browser.enabled` and `ssh.agentForwardingEnabled` were
+  set to false and the daemon restarted.
+  - Clipboard settings, Claude-in-Chrome and Remote Control were already off.
+  - Also on by default, and not checked by the provider: `sandbox.fuse`,
+    `model.server.enabled`, `platform.allowExperimentalFeatures` and
+    `kit.allowLocalKits`.
+- **Global policy:** a fresh install has none. `sbx policy ls` fails until
+  `sbx policy init` runs. The provider now says to run `sbx policy init deny-all`.
+
+Cost was similar to Linux. Wall times are for the whole eval:
+
+| Run | docker | docker-sbx |
+|---|---|---|
+| 1 sample, wall clock | 11 s | 27 s |
+| 4 samples, wall clock | 13 s | 36 s |
+| Exec per call, 1 sample | 65 ms | 270 ms |
+| Exec per call, 4 samples | about 100 ms | about 500 ms |
+| File write and read, 4 samples | 260–310 ms | 1.0–1.3 s |
+
+- **Memory:** each VM process used 0.8–1.0 GiB RSS. Host memory peaked about 2.5 GiB
+  above baseline with 4 samples.
+- **Disk:** about 3 GiB in all, including image pulls and logs.
+- **Default concurrency:** 9.
+
+**Probe differences.** All checks passed, but the transparent path behaves differently.
+Direct HTTPS to pypi.org, raw TCP to an IP and direct host loopback fail during the TLS
+handshake (`SSLEOFError`, `RemoteDisconnected`) rather than being refused. The daemon
+logs "transparent dial: blocked because l7 enforcement is unavailable". The blocked and
+allowed lists in the policy log were the same as on Linux.
+
+**Docker Desktop baseline.** These show what a plain container or a container escape
+reaches today:
+
+- `docker run --rm alpine wget -qO- http://host.docker.internal:8765/` returned the
+  directory listing from a server bound to the Mac's `127.0.0.1`.
+- `docker run --rm -v /Users:/u:ro alpine ls /u` listed every user's home directory.
 
 ## Findings that affect the design
 
@@ -379,6 +440,16 @@ cross-checks the host's `sbx policy log`.
 8. **Governance.** If org governance is active, local rules may be ineffective or
    overridden. The provider refuses when `policy check` reports `governance.active`.
    This path is untested here.
+9. **A mountless VM still has two virtio-fs shares.** `sbx inspect` reports no host or
+   runtime mounts. Even so, the daemon logs "virtiofs caching enabled for runtime" for
+   each VM. Inside a throwaway VM on Linux there are two virtio-fs devices:
+   - tag `bind-10`, mounted read-only at `/etc/resolv.conf`;
+   - tag `host`, which is not mounted.
+
+   Root in the VM, which a container escape gives, could mount `host`. What it exposes
+   is not yet known; mounting it to look needs explicit approval. Either way, the
+   host-side virtio-fs service is reachable from every VM. That is the component behind
+   the 0.42.0 macOS escape fix, so "mountless" does not mean "no virtio-fs".
 
 ## Docker's security position
 
@@ -404,8 +475,8 @@ the VM-to-host interface has had escape-class bugs within the last three months.
 
 ## Not done / unverified
 
-- macOS and Windows were not tested. Everything above is Linux/KVM only. See
-  [Testing on macOS](#testing-on-macos).
+- Windows was not tested. macOS was tested once, on Apple silicon.
+- The unmounted `host` virtio-fs share has not been inspected (finding 9).
 - Images are re-exported per task and loaded per sample (about 2.5s for 2 images). Large
   images will cost more. `sbx` may offer a shared image store; not investigated.
 - No `connection()`, port publishing, or `exec_remote` support.
