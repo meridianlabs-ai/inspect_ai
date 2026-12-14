@@ -57,6 +57,9 @@ PREFIX = "inspect-sbx-"
 GUEST_DIR = "/home/agent/inspect-sbx"
 GUEST_COMPOSE = f"{GUEST_DIR}/compose.json"
 GUEST_CA = f"{GUEST_DIR}/proxy-ca.pem"
+VM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+"""Public roots, appended to the proxy CA: hosts allowed by a plain (non-HTTP)
+rule are tunnelled, so containers see the server's own certificate."""
 GUEST_FILES = f"{GUEST_DIR}/files"
 """Where copies of host files named by the Compose project go in the VM."""
 COMPOSE = ["docker", "compose", "-p", "inspect", "-f", GUEST_COMPOSE]
@@ -507,9 +510,9 @@ class DockerSbx(SandboxEnvironment):
             docker_bytes = await sbx(
                 "exec", "-i", name, "/bin/sh", "-ec",
                 'mkdir -p "$1" && printf %s "$PROXY_CA_CERT_B64" | base64 -d > "$2" '
-                '&& test -s "$2" && cat > "$3" '
+                '&& test -s "$2" && cat "$4" >> "$2" && cat > "$3" '
                 "&& df -P -B1 /var/lib/docker | awk 'NR==2 {print $2}'",
-                "sh", GUEST_DIR, GUEST_CA, GUEST_COMPOSE,
+                "sh", GUEST_DIR, GUEST_CA, GUEST_COMPOSE, VM_CA_BUNDLE,
                 input=prepared.guest_compose,
             )  # fmt: skip
             check_docker_size(name, docker_bytes, settings.disk)

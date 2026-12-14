@@ -110,7 +110,11 @@ def _network_rule(spec: Any, index: int) -> NetworkRule:
 
 class SbxSettings(NamedTuple):
     network: tuple[NetworkRule, ...]
-    """sbx network rules for each sample's VM. Empty means offline."""
+    """sbx network rules for each sample's VM. Empty means offline.
+
+    `allow_domains` (named as in the k8s sandbox) is shorthand for one plain
+    `allow` rule for those hosts; `network` takes sbx rules as written.
+    """
     cpus: int
     memory: str
     disk: str
@@ -129,12 +133,15 @@ def read_settings(compose_file: str) -> SbxSettings:
             "rules now go under its `network` key"
         )
     ext = raw.get(EXTENSION) or {}
-    if unknown := set(ext) - {"network", "cpus", "memory", "disk"}:
+    if unknown := set(ext) - {"allow_domains", "network", "cpus", "memory", "disk"}:
         raise ValueError(f"Unknown {EXTENSION} keys: {sorted(unknown)}")
     specs = ext.get("network") or []
     if not isinstance(specs, list):
         raise ValueError(f"{EXTENSION}.network must be a list of rules")
     network = tuple(_network_rule(spec, i) for i, spec in enumerate(specs))
+    if "allow_domains" in ext:
+        domains = _strings(ext["allow_domains"], f"{EXTENSION}.allow_domains")
+        network = (NetworkRule("allow", domains), *network)
     for key in ("memory", "disk"):
         if key in ext:
             memory_bytes(str(ext[key]))

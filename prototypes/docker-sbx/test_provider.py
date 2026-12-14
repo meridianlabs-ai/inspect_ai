@@ -163,6 +163,34 @@ services: {a: {image: x}}
     ]
 
 
+def test_allow_domains_is_one_plain_allow_rule(tmp_path: Path) -> None:
+    compose = write(
+        tmp_path,
+        """
+x-inspect_docker_sbx:
+  allow_domains: [pypi.org, "*.pythonhosted.org"]
+  network:
+    - deny: upload.pypi.org
+services: {a: {image: x}}
+""",
+    )
+    rules = read_settings(compose).network
+    assert [(r.decision, r.args()) for r in rules] == [
+        ("allow", ["pypi.org,*.pythonhosted.org"]),
+        ("deny", ["upload.pypi.org"]),
+    ]
+
+
+@pytest.mark.parametrize("domains", ["[]", "[1]", "{a: b}"])
+def test_malformed_allow_domains_are_refused(tmp_path: Path, domains: str) -> None:
+    compose = write(
+        tmp_path,
+        f"x-inspect_docker_sbx: {{allow_domains: {domains}}}\nservices: {{a: {{image: x}}}}\n",
+    )
+    with pytest.raises(ValueError, match="allow_domains must be"):
+        read_settings(compose)
+
+
 @pytest.mark.parametrize(
     ("rules", "error"),
     [
@@ -195,7 +223,7 @@ def test_old_extension_name_is_refused(tmp_path: Path) -> None:
 def test_unknown_extension_keys_are_refused(tmp_path: Path) -> None:
     compose = write(
         tmp_path,
-        "x-inspect_docker_sbx: {allow_domains: [pypi.org]}\nservices: {a: {image: x}}\n",
+        "x-inspect_docker_sbx: {allowed_domains: [pypi.org]}\nservices: {a: {image: x}}\n",
     )
     with pytest.raises(ValueError, match="Unknown x-inspect_docker_sbx keys"):
         read_settings(compose)

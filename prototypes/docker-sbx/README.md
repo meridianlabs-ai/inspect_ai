@@ -30,8 +30,9 @@ cost (see [Results on macOS](#results-on-macos)).
   - The task's Compose file lists sbx network rules, which apply to that sample's VM
     only. A proxy on the host enforces them, so root in the VM cannot bypass them.
   - Rules that name HTTP methods also block domain fronting and any method not listed.
-  - Tools that ignore the proxy settings get no egress at all, so the allowlist fails
-    closed.
+    Tools that ignore the proxy settings get nothing from those hosts.
+  - Plain host rules (`allow_domains`, or a `network` rule without `method`) allow any
+    TCP traffic to the host, with or without the proxy.
   - Host loopback services, cloud metadata, UDP and raw TCP are blocked.
   - At the end of each sample the provider stops the VM and audits it on the host. The
     VM's rules must be exactly the ones it was given, and everything its policy log
@@ -216,7 +217,10 @@ go in a top-level extension, which Compose ignores:
 
 ```yaml
 x-inspect_docker_sbx:
-  network:          # omit for no network access
+  allow_domains:    # shorthand: plain host rules, as in the k8s provider
+    - pypi.org
+    - files.pythonhosted.org
+  network:          # sbx rules as written; omit both keys for no network access
     - allow: [pypi.org:443, files.pythonhosted.org:443]
       method: [GET, HEAD]
     - allow: "**.example.com"
@@ -231,6 +235,10 @@ x-inspect_docker_sbx:
 ```
 
 The extension name follows the docker provider's (`x-inspect_docker_sandbox`).
+
+**`allow_domains`** is a list of hosts, with the same name as the k8s provider's
+setting. It becomes one plain `sbx policy allow network` rule for those hosts: any
+port, any TCP traffic, wildcards as below. Use `network` for anything else.
 
 **`network`** is a list of sbx network rules. The provider does not interpret them.
 - **Mapping.** Each rule becomes one `sbx policy allow|deny network` command, with
@@ -247,8 +255,16 @@ Choose between the two kinds of rule:
 - **With `method`**, a rule is an HTTP rule. The sandbox proxy decrypts each request
   and checks its host, method and path. That blocks domain fronting, but only
   proxy-aware web traffic gets through.
-- **Without `method`**, a rule allows any TCP traffic to the host. That suits non-web
-  protocols, but permits domain fronting through shared CDNs (finding 2).
+- **Without `method`** (and for `allow_domains`), a rule allows any TCP traffic to the
+  host, through the proxy or directly. The proxy does not decrypt it. That suits
+  non-web protocols, but permits domain fronting through shared CDNs (finding 2) and
+  any HTTP method.
+
+Measured with the sample eval on Linux (2026-12-14): with `allow_domains: [pypi.org,
+files.pythonhosted.org]`, pip installs work, but a fronted request (SNI `pypi.org`, Host
+`www.python.org`), a POST to `pypi.org` and a direct connection to `pypi.org` that
+bypasses the proxy all got through. With the GET/HEAD rule in `compose.yaml`, all three
+are blocked.
 
 Nothing stops a task from allowing `**`, an IP address or a local name. That is the eval
 author's decision, as it is in the docker provider today.
@@ -328,7 +344,8 @@ seen.
    - `sbx policy check` must deny a control URL and report governance inactive.
 4. Stream the image tarball into the VM's private engine with
    `sbx exec -i <vm> docker load`. Stream the host-file tarball through `tar -x`.
-5. Write the proxy CA and the rewritten Compose file into the VM. Check that
+5. Write the CA file (the proxy CA followed by the VM's public roots, since plain host
+   rules are not decrypted) and the rewritten Compose file into the VM. Check that
    `/var/lib/docker` is no larger than `disk`. Then run `docker compose up --wait`. The
    rewritten file has no builds, sets `pull_policy: never`, and gives every service the
    proxy env and CA.
