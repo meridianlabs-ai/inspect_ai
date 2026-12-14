@@ -1,7 +1,6 @@
 """Turn a host-resolved Compose project into the project run inside the VM."""
 
 import copy
-import re
 import stat
 from hashlib import sha256
 from pathlib import Path
@@ -13,19 +12,6 @@ EXTENSION = "x-inspect_docker_sbx"
 """Top-level Compose extension holding the provider's settings."""
 
 OLD_EXTENSION = "x-inspect-sbx"
-
-_LABEL = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?"
-_DOMAIN = re.compile(rf"^(\*\.)?({_LABEL}\.)+[a-z]([a-z0-9-]*[a-z0-9])?$")
-"""A public DNS name: the last label starts with a letter, so IP literals fail."""
-_LOCAL_SUFFIXES = (
-    ".internal",
-    ".local",
-    ".localhost",
-    ".localdomain",
-    ".lan",
-    ".home.arpa",
-)
-"""Names that resolve to the host or a private network rather than the internet."""
 
 MAX_COPY_BYTES = 1 << 30
 """Largest total size of host files copied into each VM."""
@@ -57,27 +43,79 @@ def memory_bytes(memory: str) -> int:
     return int(float(number) * _UNITS[unit])
 
 
+class NetworkRule(NamedTuple):
+    """One `sbx policy allow|deny network` rule, as written in the Compose file.
+
+    The provider passes it to sbx unchanged, adding only `--sandbox <vm>`, so the
+    syntax and matching are sbx's own (see `sbx policy allow network --help`).
+    """
+
+    decision: str
+    """`allow` or `deny`."""
+    resources: tuple[str, ...]
+    method: tuple[str, ...] = ()
+    """HTTP methods, or `ANY`. Setting it makes an HTTP rule, which the sandbox
+    proxy checks per request; otherwise the rule allows any TCP traffic."""
+    path: str | None = None
+    query: tuple[str, ...] = ()
+    protocol: str | None = None
+
+    def args(self) -> list[str]:
+        """The rule's `sbx policy <decision> network` options and resources."""
+        args: list[str] = []
+        if self.method:
+            args += ["--method", ",".join(self.method)]
+        if self.path:
+            args += ["--path", self.path]
+        for query in self.query:
+            args += ["--query", query]
+        if self.protocol:
+            args += ["--protocol", self.protocol]
+        return [*args, ",".join(self.resources)]
+
+
+_RULE_KEYS = {"allow", "deny", "method", "path", "query", "protocol"}
+
+
+def _strings(value: Any, where: str) -> tuple[str, ...]:
+    items = [value] if isinstance(value, str) else value
+    if (
+        not isinstance(items, list)
+        or not items
+        or not all(isinstance(i, str) and i for i in items)
+    ):
+        raise ValueError(f"{where} must be a string or a non-empty list of strings")
+    return tuple(items)
+
+
+def _network_rule(spec: Any, index: int) -> NetworkRule:
+    where = f"{EXTENSION}.network[{index}]"
+    if not isinstance(spec, dict):
+        raise ValueError(f"{where} must be a mapping")
+    if unknown := set(spec) - _RULE_KEYS:
+        raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
+    decisions = [d for d in ("allow", "deny") if d in spec]
+    if len(decisions) != 1:
+        raise ValueError(f"{where} needs exactly one of `allow` or `deny`")
+    decision = decisions[0]
+    return NetworkRule(
+        decision=decision,
+        resources=_strings(spec[decision], f"{where}.{decision}"),
+        method=_strings(spec["method"], f"{where}.method") if "method" in spec else (),
+        path=str(spec["path"]) if "path" in spec else None,
+        query=_strings(spec["query"], f"{where}.query") if "query" in spec else (),
+        protocol=str(spec["protocol"]) if "protocol" in spec else None,
+    )
+
+
 class SbxSettings(NamedTuple):
-    allow_domains: tuple[str, ...]
-    """Domains reachable over HTTPS with GET and HEAD. Empty means offline."""
+    network: tuple[NetworkRule, ...]
+    """sbx network rules for each sample's VM. Empty means offline."""
     cpus: int
     memory: str
     disk: str
     default_service: str
     services: tuple[str, ...]
-
-
-def domain_matches(pattern: str, host: str) -> bool:
-    """Whether `host` is `pattern`, or one label below it for a `*.` pattern.
-
-    This is how sbx matches the rules (checked against sbx 0.56.0): `*.x.org`
-    matches `a.x.org` but neither `x.org` nor `a.b.x.org`.
-    """
-    host = host.lower()
-    if pattern.startswith("*."):
-        label, _, rest = host.partition(".")
-        return bool(label) and rest == pattern[2:]
-    return host == pattern
 
 
 def read_settings(compose_file: str) -> SbxSettings:
@@ -87,25 +125,16 @@ def read_settings(compose_file: str) -> SbxSettings:
         raise ValueError(f"{compose_file} defines no services")
     if OLD_EXTENSION in raw:
         raise ValueError(
-            f"{compose_file}: {OLD_EXTENSION} was renamed to {EXTENSION}, and its "
-            "`allow` key to `allow_domains`"
+            f"{compose_file}: {OLD_EXTENSION} was renamed to {EXTENSION}; egress "
+            "rules now go under its `network` key"
         )
     ext = raw.get(EXTENSION) or {}
-    unknown = set(ext) - {"allow_domains", "cpus", "memory", "disk"}
-    if unknown:
+    if unknown := set(ext) - {"network", "cpus", "memory", "disk"}:
         raise ValueError(f"Unknown {EXTENSION} keys: {sorted(unknown)}")
-    allow_domains = tuple(ext.get("allow_domains") or ())
-    for domain in allow_domains:
-        if (
-            not isinstance(domain, str)
-            or not _DOMAIN.match(domain)
-            or domain.endswith(_LOCAL_SUFFIXES)
-        ):
-            raise ValueError(
-                f"{EXTENSION}.allow_domains entries must be lowercase public domain "
-                f"names, optionally starting with `*.`; HTTPS on port 443 is implied. "
-                f"IP addresses and local names are refused: {domain!r}"
-            )
+    specs = ext.get("network") or []
+    if not isinstance(specs, list):
+        raise ValueError(f"{EXTENSION}.network must be a list of rules")
+    network = tuple(_network_rule(spec, i) for i, spec in enumerate(specs))
     for key in ("memory", "disk"):
         if key in ext:
             memory_bytes(str(ext[key]))
@@ -121,7 +150,7 @@ def read_settings(compose_file: str) -> SbxSettings:
         flagged[0] if flagged else ("default" if "default" in services else services[0])
     )
     return SbxSettings(
-        allow_domains=allow_domains,
+        network=network,
         cpus=int(ext.get("cpus", DEFAULT_CPUS)),
         memory=str(ext.get("memory", DEFAULT_MEMORY)),
         disk=str(ext.get("disk", DEFAULT_DISK)),

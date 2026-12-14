@@ -1,8 +1,8 @@
 """Inspect sandbox provider: each sample's Compose project in its own Docker Sandboxes microVM.
 
 Usage: `sandbox=("docker-sbx", "compose.yaml")`. Egress is declared in the
-Compose file under `x-inspect_docker_sbx.allow_domains` and granted to that
-sample's VM only.
+Compose file as sbx network rules under `x-inspect_docker_sbx.network`, and
+granted to that sample's VM only.
 """
 
 import json
@@ -39,8 +39,8 @@ from inspect_ai.util import (
 from ._compose import (
     DEFAULT_MEMORY,
     MAX_COPY_BYTES,
+    NetworkRule,
     SbxSettings,
-    domain_matches,
     guest_compose,
     host_copies,
     memory_bytes,
@@ -49,7 +49,7 @@ from ._compose import (
     transfer_tag,
 )
 from ._host import kit_problems, secret_problems, setting_problems
-from ._policy import foreign_grants, global_grants, has_global_deny_all, scoped_grants
+from ._policy import foreign_grants, global_grants, has_global_deny_all, scoped_rules
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,6 @@ GUEST_CA = f"{GUEST_DIR}/proxy-ca.pem"
 GUEST_FILES = f"{GUEST_DIR}/files"
 """Where copies of host files named by the Compose project go in the VM."""
 COMPOSE = ["docker", "compose", "-p", "inspect", "-f", GUEST_COMPOSE]
-ALLOWED_METHODS = "GET,HEAD"
 MIN_SBX_VERSION = (0, 55, 0)
 """0.55.0 blocks a sandbox's network until its egress policy is installed, and fixes
 GHSA-h7m7-wfj3-cprf (kit credential bindings)."""
@@ -129,103 +128,95 @@ async def check_global_policy() -> None:
         )
 
 
-async def grant_egress(name: str, allow: tuple[str, ...]) -> None:
-    """Grant HTTPS GET/HEAD to the `allow` domains for one VM, then verify it."""
+async def policy_decision(name: str, *args: str) -> dict[str, Any]:
+    """`sbx policy check ... --sandbox name`: what the VM's rules decide now."""
+    result = await subprocess(
+        ["sbx", "--no-input", "policy", "check", *args, "--sandbox", name, "--json"],
+        timeout=60,
+    )
+    try:
+        out: dict[str, Any] = json.loads(result.stdout)
+    except json.JSONDecodeError as ex:
+        raise SbxError(f"policy check {args}: {result.stderr}") from ex
+    if (out.get("governance") or {}).get("active"):
+        raise SbxError(
+            "Organization governance is active; local per-sample rules may not "
+            "take effect. docker-sbx cannot verify egress under governance."
+        )
+    return out
+
+
+async def grant_egress(name: str, network: tuple[NetworkRule, ...]) -> frozenset[str]:
+    """Add the task's network rules to one VM and return their rule IDs.
+
+    Each rule goes to sbx as written, scoped to this VM. The IDs let the
+    end-of-sample audit tell these rules from any added later.
+    """
     rules = (await sbx_json("policy", "ls", name))["rules"]
     if not has_global_deny_all(rules):
         raise SbxError(f"{name}: global policy is no longer deny-all")
     if foreign := foreign_grants(rules, name):
         raise SbxError(f"{name}: inherited egress grants: {'; '.join(foreign)}")
 
-    if allow:
-        # HTTP rules (rather than TCP host rules) make the proxy decrypt and
-        # check the Host header and method, which stops domain fronting via an
-        # allowed CDN name. Connections that bypass the proxy are refused.
-        await sbx(
-            "policy", "allow", "network", "--sandbox", name,
-            "--method", ALLOWED_METHODS, "--path", "/**",
-            ",".join(f"{h}:443" for h in allow),
-        )  # fmt: skip
+    for rule in network:
+        await sbx("policy", rule.decision, "network", "--sandbox", name, *rule.args())
 
-    if problems := grant_problems(
-        (await sbx_json("policy", "ls", name))["rules"], name, allow
-    ):
-        raise SbxError(f"{name}: {'; '.join(problems)}")
-
-    async def decision(*args: str) -> dict[str, Any]:
-        result = await subprocess(
-            [
-                "sbx",
-                "--no-input",
-                "policy",
-                "check",
-                *args,
-                "--sandbox",
-                name,
-                "--json",
-            ],
-            timeout=60,
-        )
-        try:
-            out: dict[str, Any] = json.loads(result.stdout)
-        except json.JSONDecodeError as ex:
-            raise SbxError(f"policy check {args}: {result.stderr}") from ex
-        if (out.get("governance") or {}).get("active"):
-            raise SbxError(
-                "Organization governance is active; local per-sample rules may not "
-                "take effect. docker-sbx cannot verify egress under governance."
-            )
-        return out
-
-    for domain in allow:
-        h = domain.replace("*.", "inspect-check.", 1)
-        if not (await decision("http", f"https://{h}/simple/"))["allowed"]:
-            raise SbxError(f"{name}: GET https://{h}/ is not allowed after granting it")
-        if (await decision("http", "--method", "POST", f"https://{h}/"))["allowed"]:
-            raise SbxError(f"{name}: POST https://{h}/ is allowed")
-    if (await decision("http", CONTROL_URL))["allowed"]:
+    rules = (await sbx_json("policy", "ls", name))["rules"]
+    if foreign := foreign_grants(rules, name):
+        raise SbxError(f"{name}: inherited egress grants: {'; '.join(foreign)}")
+    granted = frozenset(scoped_rules(rules, name))
+    if network and not granted:
+        raise SbxError(f"{name}: sbx lists none of the task's network rules")
+    if (await policy_decision(name, "http", CONTROL_URL))["allowed"]:
         raise SbxError(f"{name}: control URL {CONTROL_URL} is allowed")
+    return granted
 
 
-def grant_problems(
-    rules: list[dict[str, Any]], name: str, allow: tuple[str, ...]
-) -> list[str]:
-    """Ways the rules applying to VM `name` differ from the grant for `allow`."""
-    problems = [
-        f"egress grant not made by docker-sbx: {g}" for g in foreign_grants(rules, name)
-    ]
-    expected = {("http", f"{d}:443", tuple(ALLOWED_METHODS.split(","))) for d in allow}
-    if (actual := scoped_grants(rules, name)) != expected:
-        problems.append(f"scoped grants {sorted(actual)} != {sorted(expected)}")
-    return problems
+async def allowed_now(name: str, host_port: str) -> bool:
+    """Whether the VM's current rules allow traffic to `host_port`.
+
+    The policy log does not say which kind of request was made. A host covered by
+    an HTTP rule is refused by a plain network check, so both checks are asked.
+    """
+    if (await policy_decision(name, "network", host_port))["allowed"]:
+        return True
+    host, _, port = host_port.rpartition(":")
+    url = f"https://{host}/" if port == "443" else f"http://{host_port}/"
+    return bool((await policy_decision(name, "http", url))["allowed"])
 
 
-def egress_outside_grant(log: dict[str, Any], allow: tuple[str, ...]) -> list[str]:
-    """Destinations a VM's policy log shows were allowed but not granted."""
-    unexpected = set()
-    for entry in log.get("allowed") or []:
-        host, _, port = str(entry.get("host", "")).rpartition(":")
-        if port != "443" or not any(domain_matches(d, host) for d in allow):
-            unexpected.add(str(entry.get("host")))
-    return sorted(unexpected)
-
-
-async def audit_egress(name: str, allow: tuple[str, ...]) -> list[str]:
-    """Check a finished sample's egress against its grant.
+async def audit_egress(name: str, granted: frozenset[str]) -> list[str]:
+    """Check a finished sample's egress against the rules it was given.
 
     The grant is verified at sample start, but a global rule or an approval added
     during the sample would widen egress unseen. The VM is stopped first, so
-    nothing reaches the network between this check and removal. The policy log
-    records only `host:port`, so the rules are checked again as well: that is
-    where a wider rule for a granted domain (more methods, or a TCP rule that
-    permits domain fronting) shows up, if it is still in place.
+    nothing reaches the network between this check and removal.
+
+    - The rules applying to the VM must be exactly those added at sample start.
+    - With that confirmed, every destination the policy log shows as allowed
+      must still be allowed, which sbx decides with its own matching.
     """
     await sbx("stop", name, timeout=120)
-    problems = grant_problems(
-        (await sbx_json("policy", "ls", name))["rules"], name, allow
-    )
+    rules = (await sbx_json("policy", "ls", name))["rules"]
+    problems = [
+        f"egress grant not made by docker-sbx: {g}" for g in foreign_grants(rules, name)
+    ]
+    scoped = scoped_rules(rules, name)
+    problems += [
+        f"rule added during the sample: {d}"
+        for i, d in scoped.items()
+        if i not in granted
+    ]
+    problems += [
+        f"rule removed during the sample: {i}" for i in granted - scoped.keys()
+    ]
+    if problems:
+        return problems
     log = await sbx_json("policy", "log", name, "--limit", "0")
-    problems += [f"allowed {h}" for h in egress_outside_grant(log, allow)]
+    for entry in log.get("allowed") or []:
+        host = str(entry.get("host", ""))
+        if not await allowed_now(name, host):
+            problems.append(f"allowed {host}, which the sample's rules do not allow")
     return problems
 
 
@@ -373,13 +364,20 @@ class DockerSbx(SandboxEnvironment):
     """One mountless Docker Sandboxes VM per sample; one environment per Compose service."""
 
     def __init__(
-        self, name: str, service: str, container: str, working_dir: str
+        self,
+        name: str,
+        service: str,
+        container: str,
+        working_dir: str,
+        granted: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__()
         self.name = name
         self.service = service
         self.container = container
         self.working_dir = working_dir
+        self.granted = granted
+        """IDs of the sbx rules added for this VM at sample start."""
 
     @classmethod
     def config_files(cls) -> list[str]:
@@ -484,7 +482,7 @@ class DockerSbx(SandboxEnvironment):
                     f"{name} is not running detached (state={info.get('state')}, "
                     f"detached={info.get('detached')}); it would auto-stop when idle"
                 )
-            await grant_egress(name, settings.allow_domains)
+            granted = await grant_egress(name, settings.network)
             lap("policy")
 
             with prepared.images_tar.open("rb") as tar:
@@ -533,7 +531,9 @@ class DockerSbx(SandboxEnvironment):
                 pwd = await sbx(
                     "exec", name, "docker", "exec", container, "/bin/sh", "-c", "pwd"
                 )
-                envs[service] = cls(name, service, container, pwd.strip() or "/")
+                envs[service] = cls(
+                    name, service, container, pwd.strip() or "/", granted
+                )
             logger.info("docker-sbx %s ready: %s", name, timings)
             return envs
         except BaseException:
@@ -548,19 +548,18 @@ class DockerSbx(SandboxEnvironment):
         environments: dict[str, SandboxEnvironment],
         interrupted: bool,
     ) -> None:
-        names = {env.as_type(DockerSbx).name for env in environments.values()}
-        prepared = _prepared.get(_compose_path(config))
+        vms = {
+            env.as_type(DockerSbx).name: env.as_type(DockerSbx).granted
+            for env in environments.values()
+        }
         unexpected: dict[str, list[str]] = {}
-        for name in sorted(names):
+        for name, granted in sorted(vms.items()):
             try:
-                if not interrupted and prepared:
-                    allow = prepared.settings.allow_domains
-                    if found := await audit_egress(name, allow):
+                if not interrupted:
+                    if found := await audit_egress(name, granted):
                         unexpected[name] = found
             finally:
                 await _remove(name)
-        if not interrupted and not prepared:
-            raise SbxError("Cannot audit sample egress: the task's settings are gone")
         if unexpected:
             raise SbxError(
                 "The sample's egress went beyond its grant (a global rule or an "

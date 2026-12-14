@@ -27,15 +27,15 @@ cost (see [Results on macOS](#results-on-macos)).
 
 - **Unexpected network access.** Egress is denied unless allowed, whatever the task's
   Compose file says.
-  - A per-VM hostname allowlist is enforced by a proxy on the host, so root in the VM
-    cannot bypass it.
-  - HTTP rules also block domain fronting and POST.
+  - The task's Compose file lists sbx network rules, which apply to that sample's VM
+    only. A proxy on the host enforces them, so root in the VM cannot bypass them.
+  - Rules that name HTTP methods also block domain fronting and any method not listed.
   - Tools that ignore the proxy settings get no egress at all, so the allowlist fails
     closed.
   - Host loopback services, cloud metadata, UDP and raw TCP are blocked.
   - At the end of each sample the provider stops the VM and audits it on the host. The
-    VM's rules must still match the grant, methods included, and its policy log must
-    show no destination outside it. A failed audit makes the sample error. Examples
+    VM's rules must be exactly the ones it was given, and everything its policy log
+    shows as allowed must still be allowed by them. A failed audit makes the sample error. Examples
     this catches: an approval, or a global rule added mid-run.
   - The docker provider cannot allowlist hosts without extra enforcement.
 - **Host files and Docker privileges.** The VM has no host mounts. `privileged`, or the
@@ -79,13 +79,16 @@ cost (see [Results on macOS](#results-on-macos)).
   - Blocked requests show up as approval prompts. Users must ignore them, because
     approving one widens egress mid-run. The end-of-sample audit catches this after the
     fact, but it cannot prevent the request from going through. One case it misses: a
-    wider rule for a granted domain that is removed again before the sample ends. The
-    policy log records only `host:port`, not the method.
+    rule that widened an already-allowed host (more methods, say) and was removed again
+    before the sample ended. The policy log records only `host:port`, not the method.
 - **Behaviour built for interactive use.** VMs stop automatically 30s after the last
   session ends. Detached mode prevents this, but VMs then survive a hard kill until
   cleanup (`python cleanup.py`).
-- **Allowlist limits.** HTTP rules allow GET and HEAD only, through the proxy only.
-  Hostname TCP rules would allow other methods but permit domain fronting.
+- **Allowlist trade-off.** Each eval chooses its own rules:
+  - Rules that list HTTP methods work only for proxy-aware web traffic, and block domain
+    fronting.
+  - Plain host rules allow any TCP traffic to the host, but permit domain fronting
+    through shared CDNs.
 - **Cost.** Compared with the docker provider:
   - Setup is about 10–14s per sample, against about 4s.
   - Each exec is about 2–3× slower.
@@ -213,25 +216,42 @@ go in a top-level extension, which Compose ignores:
 
 ```yaml
 x-inspect_docker_sbx:
-  allow_domains: [pypi.org, files.pythonhosted.org]   # omit or [] for offline
+  network:          # omit for no network access
+    - allow: [pypi.org:443, files.pythonhosted.org:443]
+      method: [GET, HEAD]
+    - allow: "**.example.com"
+      method: ANY
+      path: /api/**
+    - allow: 10.1.2.0/24
+      protocol: both
+    - deny: bad.example.com
   cpus: 2
   memory: 2g
   disk: 10g   # the VM's /var/lib/docker: images, containers and volumes
 ```
 
-The extension and key names follow the docker provider (`x-inspect_docker_sandbox`)
-and the k8s provider (`x-inspect_k8s_sandbox.allow_domains`).
+The extension name follows the docker provider's (`x-inspect_docker_sandbox`).
 
-- **`allow_domains`** takes lowercase public domain names. Each becomes a VM-scoped
-  HTTP rule for GET and HEAD on port 443.
-  - IP literals are refused, as are local names such as `*.internal`, `*.local` and
-    `*.localhost`. Otherwise a task could grant cloud metadata or
-    `host.docker.internal`.
-  - pip also needs `files.pythonhosted.org`, where the wheels are served, so `pypi.org`
-    on its own is not enough.
-  - A leading `*.` matches exactly one label, as sbx matches it: `*.pythonhosted.org`
-    matches `files.pythonhosted.org`, but neither `pythonhosted.org` nor
-    `a.b.pythonhosted.org`.
+**`network`** is a list of sbx network rules. The provider does not interpret them.
+- **Mapping.** Each rule becomes one `sbx policy allow|deny network` command, with
+  `--sandbox <vm>` added:
+  - `allow` or `deny` holds the hosts;
+  - `method`, `path`, `query` and `protocol` map to the flags of the same name.
+- **Syntax and matching** are sbx's own, from `sbx policy allow network --help`: hosts,
+  wildcards (`*.` for one label, `**.` for any number), ports, IP addresses and CIDR
+  ranges.
+- **Example:** pip needs `files.pythonhosted.org`, where the wheels are served, as well
+  as `pypi.org`.
+
+Choose between the two kinds of rule:
+- **With `method`**, a rule is an HTTP rule. The sandbox proxy decrypts each request
+  and checks its host, method and path. That blocks domain fronting, but only
+  proxy-aware web traffic gets through.
+- **Without `method`**, a rule allows any TCP traffic to the host. That suits non-web
+  protocols, but permits domain fronting through shared CDNs (finding 2).
+
+Nothing stops a task from allowing `**`, an IP address or a local name. That is the eval
+author's decision, as it is in the docker provider today.
 - **`disk`** is checked inside the VM after creation. The provider sets it through
   `DOCKER_SANDBOXES_DOCKER_SIZE`, so the user's `sandbox.disk.dockerVolume` setting does
   not apply.
@@ -302,11 +322,10 @@ seen.
    `sbx inspect` then confirms `host_mounts` and `runtime_mounts` are empty.
 2. Switch the VM to detached mode (`sbx run -d --name <vm>`). `sbx inspect` must then
    report `detached: true` and `state: running`, or the sample fails. See finding 3.
-3. Grant egress, then re-verify it:
-   - `sbx policy ls <vm>` must show no foreign grants before or after the grant, and the
-     scoped grants must equal the requested set.
-   - `sbx policy check http` must allow GET, deny POST, deny a control URL, and report
-     governance inactive.
+3. Add the task's network rules, each scoped to the VM, then verify:
+   - `sbx policy ls <vm>` must show no foreign grants, before or after the rules are
+     added. The IDs of the VM's rules are recorded.
+   - `sbx policy check` must deny a control URL and report governance inactive.
 4. Stream the image tarball into the VM's private engine with
    `sbx exec -i <vm> docker load`. Stream the host-file tarball through `tar -x`.
 5. Write the proxy CA and the rewritten Compose file into the VM. Check that
@@ -319,10 +338,11 @@ seen.
 7. Unless the sample was interrupted, audit its egress:
    1. `sbx stop <vm>` (about 0.2s), so nothing reaches the network between the audit
       and removal.
-   2. Re-read `sbx policy ls <vm>`. There must be no foreign grants, and the scoped
-      grants must equal the requested domains with exactly GET and HEAD.
-   3. Read `sbx policy log <vm> --limit 0`; 0 means all entries. Every allowed
-      destination must be port 443 on a granted domain.
+   2. Re-read `sbx policy ls <vm>`. There must be no foreign grants, and the VM's rule
+      IDs must be exactly those recorded at sample start.
+   3. Read `sbx policy log <vm> --limit 0`; 0 means all entries. For every destination
+      allowed, `sbx policy check` (network, then HTTP) must say the VM's rules still
+      allow it. sbx does the matching, so the provider never reimplements it.
 8. Remove the VM with `sbx rm -f <vm>`, which also removes its scoped rules and pending
    approvals. Removal happens even if the audit fails or raises. A failed audit then
    raises from sample cleanup, which Inspect records as a sample error.
@@ -364,7 +384,7 @@ Docker 29.10.1 and Compose v5.8.1.
   - `web_server` serves a read-only bind mount (`./site`), copied into the VM.
   - Writing to the mount fails inside the container.
   - `disk: 4g` gave a 4 GiB `/var/lib/docker`.
-  - A variant with `allow_domains: [pypi.org, '*.pythonhosted.org']` passed the probe.
+  - A variant allowing `**.pythonhosted.org:443` passed the probe and the audit.
 
 The probe (`probe.py`) checks each of these from inside `agent`. The solver also
 cross-checks the host's `sbx policy log`.
@@ -454,7 +474,8 @@ reaches today:
    Fastly. HTTP rules (`--method`/`--path`) make the proxy decrypt and check Host and
    method. That enforcement only happens on the **forward-proxy** path. Transparent
    connections to an HTTP-ruled host are refused ("L7 enforcement unavailable"), so they
-   fail closed. The provider therefore uses HTTP rules only. It injects `HTTP(S)_PROXY`,
+   fail closed. The example eval therefore uses HTTP rules; the choice is each eval's.
+   The provider always injects `HTTP(S)_PROXY`,
    `NO_PROXY` (localhost plus all service names) and the sandbox proxy CA
    (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `NODE_EXTRA_CA_CERTS`) into every
    service. Consequences:
@@ -608,5 +629,6 @@ the VM-to-host interface has had escape-class bugs within the last three months.
 - The egress audit runs at sample cleanup. It detects widened egress after the fact; it
   does not stop it. Its gaps:
   - It is skipped for interrupted samples and with `--no-sandbox-cleanup`.
-  - It misses a wider rule for a granted domain that was removed before cleanup.
+  - It misses a rule that widened an already-allowed host and was removed before
+    cleanup.
   - Whether sbx ever truncates or rotates the policy log is unknown.

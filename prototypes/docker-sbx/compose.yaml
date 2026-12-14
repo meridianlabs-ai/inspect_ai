@@ -1,7 +1,11 @@
-# Two services in one Docker Sandboxes VM. Egress is granted to this sample's
-# VM only: HTTPS GET/HEAD to the domains below, through the sandbox proxy.
+# Two services in one Docker Sandboxes VM.
 x-inspect_docker_sbx:
-  allow_domains: [pypi.org, files.pythonhosted.org]
+  # sbx network rules, passed to `sbx policy allow|deny network` as written and
+  # scoped to this sample's VM. Setting `method` makes an HTTP rule, which the
+  # sandbox proxy checks per request (and which blocks domain fronting).
+  network:
+    - allow: [pypi.org:443, files.pythonhosted.org:443]
+      method: [GET, HEAD]
   cpus: 2
   memory: 2g
   disk: 4g   # the VM's /var/lib/docker

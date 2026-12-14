@@ -1,6 +1,7 @@
 """Tests that need no hypervisor or Docker sign-in."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -12,7 +13,7 @@ import pytest
 from inspect_docker_sbx._compose import (
     CA_TARGET,
     DEFAULT_DISK,
-    domain_matches,
+    NetworkRule,
     guest_compose,
     host_copies,
     memory_bytes,
@@ -114,47 +115,73 @@ def test_settings_put_default_service_first(tmp_path: Path) -> None:
     settings = read_settings(
         write(
             tmp_path,
-            "x-inspect_docker_sbx: {allow_domains: [pypi.org], memory: 4g}\n"
+            "x-inspect_docker_sbx: {memory: 4g}\n"
             "services:\n  web: {image: a}\n  agent: {image: b, x-default: true}\n",
         )
     )
     assert settings.services == ("agent", "web")
-    assert settings.allow_domains == ("pypi.org",)
+    assert settings.network == ()
     assert settings.memory == "4g"
     assert settings.disk == DEFAULT_DISK
 
 
-def domains_compose(tmp_path: Path, entry: str) -> str:
-    return write(
+def test_network_rules_pass_through_to_sbx(tmp_path: Path) -> None:
+    compose = write(
         tmp_path,
-        f"x-inspect_docker_sbx: {{allow_domains: ['{entry}']}}\n"
-        "services: {a: {image: x}}\n",
+        """
+x-inspect_docker_sbx:
+  network:
+    - allow: [pypi.org:443, files.pythonhosted.org:443]
+      method: [GET, HEAD]
+    - allow: "**.example.com"
+      method: ANY
+      path: /api/**
+      query: [v=1]
+    - allow: 10.0.0.0/8
+      protocol: both
+    - deny: bad.example.com
+services: {a: {image: x}}
+""",
     )
+    rules = read_settings(compose).network
+    assert [(r.decision, r.args()) for r in rules] == [
+        ("allow", ["--method", "GET,HEAD", "pypi.org:443,files.pythonhosted.org:443"]),
+        (
+            "allow",
+            [
+                "--method",
+                "ANY",
+                "--path",
+                "/api/**",
+                "--query",
+                "v=1",
+                "**.example.com",
+            ],
+        ),
+        ("allow", ["--protocol", "both", "10.0.0.0/8"]),
+        ("deny", ["bad.example.com"]),
+    ]
 
 
 @pytest.mark.parametrize(
-    "entry",
+    ("rules", "error"),
     [
-        "https://pypi.org",
-        "pypi.org:443",
-        "PyPI.org",
-        "*pypi.org",
-        "*.*.x.org",
-        "local",
-        "169.254.169.254",
-        "*.0.0.1",
-        "host.docker.internal",
-        "printer.local",
+        ("{allow: x.org, deny: y.org}", "exactly one of"),
+        ("{method: [GET]}", "exactly one of"),
+        ("{allow: x.org, methods: [GET]}", "unknown keys"),
+        ("{allow: []}", "non-empty list of strings"),
+        ("x.org", "must be a mapping"),
     ],
 )
-def test_allow_domains_must_be_public_domain_names(tmp_path: Path, entry: str) -> None:
-    with pytest.raises(ValueError, match="lowercase public domain names"):
-        read_settings(domains_compose(tmp_path, entry))
-
-
-def test_allow_domains_accepts_one_wildcard_label(tmp_path: Path) -> None:
-    settings = read_settings(domains_compose(tmp_path, "*.pythonhosted.org"))
-    assert settings.allow_domains == ("*.pythonhosted.org",)
+def test_malformed_network_rules_are_refused(
+    tmp_path: Path, rules: str, error: str
+) -> None:
+    compose = write(
+        tmp_path,
+        f"x-inspect_docker_sbx: {{network: [{rules}]}}\nservices: {{a: {{image: x}}}}\n",
+    )
+    with pytest.raises(ValueError, match=error):
+        read_settings(compose)
 
 
 def test_old_extension_name_is_refused(tmp_path: Path) -> None:
@@ -165,28 +192,13 @@ def test_old_extension_name_is_refused(tmp_path: Path) -> None:
         read_settings(compose)
 
 
-def test_old_extension_keys_are_refused(tmp_path: Path) -> None:
+def test_unknown_extension_keys_are_refused(tmp_path: Path) -> None:
     compose = write(
         tmp_path,
-        "x-inspect_docker_sbx: {allow: [pypi.org]}\nservices: {a: {image: x}}\n",
+        "x-inspect_docker_sbx: {allow_domains: [pypi.org]}\nservices: {a: {image: x}}\n",
     )
     with pytest.raises(ValueError, match="Unknown x-inspect_docker_sbx keys"):
         read_settings(compose)
-
-
-@pytest.mark.parametrize(
-    ("pattern", "host", "expected"),
-    [
-        ("pypi.org", "pypi.org", True),
-        ("pypi.org", "www.pypi.org", False),
-        ("*.pythonhosted.org", "files.pythonhosted.org", True),
-        ("*.pythonhosted.org", "pythonhosted.org", False),
-        ("*.pythonhosted.org", "a.b.pythonhosted.org", False),
-        ("*.pythonhosted.org", "evilpythonhosted.org", False),
-    ],
-)
-def test_domain_matches_like_sbx(pattern: str, host: str, expected: bool) -> None:
-    assert domain_matches(pattern, host) is expected
 
 
 CONFIG: dict[str, Any] = {
@@ -348,6 +360,9 @@ def test_archive_keeps_symlinks_as_links(tmp_path: Path) -> None:
     assert members["files/0/link"].linkname == "/etc/passwd"
 
 
+PYPI = NetworkRule("allow", ("pypi.org:443",), method=("GET", "HEAD"))
+
+
 def fake_sbx(rules: list[dict[str, Any]], calls: list[tuple[str, ...]]) -> Any:
     async def sbx(*args: str, **_: Any) -> str:
         calls.append(args)
@@ -366,7 +381,7 @@ async def test_inherited_grant_stops_before_granting(
     rules = [DENY_ALL, allow("global", "example.org:443")]
     monkeypatch.setattr(provider, "sbx", fake_sbx(rules, calls))
     with pytest.raises(provider.SbxError, match="inherited egress grants"):
-        await provider.grant_egress("me", ("pypi.org",))
+        await provider.grant_egress("me", (PYPI,))
     assert not any(call[:2] == ("policy", "allow") for call in calls)
 
 
@@ -570,11 +585,38 @@ def test_kit_with_more_is_refused(kit: dict[str, Any]) -> None:
     assert kit_problems(kit)
 
 
+@pytest.mark.anyio
+async def test_grant_passes_rules_and_records_their_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    scoped = allow("sandbox:me", "pypi.org:443", kind="http")
+    listings = [[DENY_ALL], [DENY_ALL, scoped]]
+
+    async def sbx(*args: str, **_: Any) -> str:
+        calls.append(args)
+        if args[:2] == ("policy", "ls"):
+            return json.dumps({"rules": listings.pop(0)})
+        return ""
+
+    monkeypatch.setattr(provider, "sbx", sbx)
+    monkeypatch.setattr(
+        provider, "policy_decision", AsyncMock(return_value={"allowed": False})
+    )
+    granted = await provider.grant_egress("me", (PYPI,))
+    assert granted == {scoped["id"]}
+    assert (
+        "policy", "allow", "network", "--sandbox", "me",
+        "--method", "GET,HEAD", "pypi.org:443",
+    ) in calls  # fmt: skip
+
+
 class FakeEnv:
     """Stands in for a DockerSbx environment in sample_cleanup."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, granted: frozenset[str] = frozenset()) -> None:
         self.name = name
+        self.granted = granted
 
     def as_type(self, _: type) -> "FakeEnv":
         return self
@@ -592,94 +634,95 @@ def prepare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext: str = "") -> s
     return compose
 
 
-def granted(vm: str, domain: str, methods: list[str]) -> dict[str, Any]:
-    return {
-        **allow(f"sandbox:{vm}", f"{domain}:443", kind="http"),
-        "methods": methods,
-    }
+PYPI_RULE = allow("sandbox:vm1", "pypi.org:443", kind="http")
+GRANTED = frozenset({PYPI_RULE["id"]})
 
 
 def audit_sbx(
-    allowed: list[str],
     calls: list[tuple[str, ...]],
-    rules: list[dict[str, Any]] | None = None,
+    rules: list[dict[str, Any]],
+    allowed: Sequence[str] = (),
 ) -> Any:
     async def sbx(*args: str, **kwargs: Any) -> str:
         calls.append(args)
         if args[:2] == ("policy", "log"):
             return json.dumps({"allowed": [{"host": h} for h in allowed]})
         if args[:2] == ("policy", "ls"):
-            return json.dumps({"rules": [DENY_ALL, *(rules or [])]})
+            return json.dumps({"rules": [DENY_ALL, *rules]})
         return ""
 
     return sbx
 
 
-PYPI_EXT = "x-inspect_docker_sbx: {allow_domains: [pypi.org]}\n"
-PYPI_RULE = granted("vm1", "pypi.org", ["GET", "HEAD"])
-
-
-async def cleanup(compose: str) -> None:
+async def cleanup(granted: frozenset[str] = GRANTED, interrupted: bool = False) -> None:
     await provider.DockerSbx.sample_cleanup(
-        "t", compose, {"a": cast(Any, FakeEnv("vm1"))}, interrupted=False
+        "t", "unused", {"a": cast(Any, FakeEnv("vm1", granted))}, interrupted
     )
 
 
+def allowed_by_rules(*hosts: str) -> Any:
+    async def allowed_now(name: str, host: str) -> bool:
+        return host in hosts
+
+    return allowed_now
+
+
 @pytest.mark.anyio
-async def test_cleanup_refuses_egress_outside_the_grant(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+async def test_cleanup_accepts_egress_the_rules_allow(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ext = "x-inspect_docker_sbx: {allow_domains: [pypi.org, '*.pythonhosted.org']}\n"
-    compose = prepare(tmp_path, monkeypatch, ext)
     calls: list[tuple[str, ...]] = []
-    rules = [PYPI_RULE, granted("vm1", "*.pythonhosted.org", ["HEAD", "GET"])]
-    allowed = ["pypi.org:443", "files.pythonhosted.org:443", "example.org:443"]
-    monkeypatch.setattr(provider, "sbx", audit_sbx(allowed, calls, rules))
-    with pytest.raises(provider.SbxError, match=r"allowed example\.org:443"):
-        await cleanup(compose)
+    monkeypatch.setattr(
+        provider, "sbx", audit_sbx(calls, [PYPI_RULE], ["pypi.org:443"])
+    )
+    monkeypatch.setattr(provider, "allowed_now", allowed_by_rules("pypi.org:443"))
+    await cleanup()
     assert calls[0] == ("stop", "vm1")
     assert calls[-1] == ("rm", "-f", "vm1")
 
 
 @pytest.mark.anyio
-async def test_cleanup_accepts_granted_egress(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+async def test_cleanup_refuses_egress_the_rules_do_not_allow(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    compose = prepare(tmp_path, monkeypatch, PYPI_EXT)
     calls: list[tuple[str, ...]] = []
-    monkeypatch.setattr(
-        provider, "sbx", audit_sbx(["pypi.org:443"], calls, [PYPI_RULE])
-    )
-    await cleanup(compose)
+    logged = ["pypi.org:443", "example.org:443"]
+    monkeypatch.setattr(provider, "sbx", audit_sbx(calls, [PYPI_RULE], logged))
+    monkeypatch.setattr(provider, "allowed_now", allowed_by_rules("pypi.org:443"))
+    with pytest.raises(provider.SbxError, match=r"allowed example\.org:443, which"):
+        await cleanup()
     assert calls[-1] == ("rm", "-f", "vm1")
 
 
 @pytest.mark.parametrize(
-    "extra",
+    ("rules", "error"),
     [
-        granted("vm1", "pypi.org", ["POST"]),
-        allow("global", "pypi.org:443"),
+        (
+            [
+                PYPI_RULE,
+                allow("sandbox:vm1", "pypi.org:443", kind="http") | {"id": "x"},
+            ],
+            "rule added during the sample",
+        ),
+        ([PYPI_RULE, allow("global", "github.com:443")], "not made by docker-sbx"),
+        ([], "rule removed during the sample"),
     ],
 )
 @pytest.mark.anyio
-async def test_cleanup_refuses_a_wider_rule_for_a_granted_domain(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extra: dict[str, Any]
+async def test_cleanup_refuses_rule_changes(
+    monkeypatch: pytest.MonkeyPatch, rules: list[dict[str, Any]], error: str
 ) -> None:
-    compose = prepare(tmp_path, monkeypatch, PYPI_EXT)
     calls: list[tuple[str, ...]] = []
-    monkeypatch.setattr(
-        provider, "sbx", audit_sbx(["pypi.org:443"], calls, [PYPI_RULE, extra])
-    )
-    with pytest.raises(provider.SbxError, match="beyond its grant"):
-        await cleanup(compose)
+    monkeypatch.setattr(provider, "sbx", audit_sbx(calls, rules))
+    with pytest.raises(provider.SbxError, match=error):
+        await cleanup()
     assert calls[-1] == ("rm", "-f", "vm1")
 
 
 @pytest.mark.anyio
 async def test_cleanup_removes_the_vm_when_the_audit_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    compose = prepare(tmp_path, monkeypatch, PYPI_EXT)
     calls: list[tuple[str, ...]] = []
 
     async def sbx(*args: str, **kwargs: Any) -> str:
@@ -690,20 +733,17 @@ async def test_cleanup_removes_the_vm_when_the_audit_fails(
 
     monkeypatch.setattr(provider, "sbx", sbx)
     with pytest.raises(provider.SbxError, match="daemon unreachable"):
-        await cleanup(compose)
+        await cleanup()
     assert calls[-1] == ("rm", "-f", "vm1")
 
 
 @pytest.mark.anyio
 async def test_interrupted_cleanup_only_removes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    compose = prepare(tmp_path, monkeypatch)
     calls: list[tuple[str, ...]] = []
-    monkeypatch.setattr(provider, "sbx", audit_sbx(["example.org:443"], calls))
-    await provider.DockerSbx.sample_cleanup(
-        "t", compose, {"a": cast(Any, FakeEnv("vm1"))}, interrupted=True
-    )
+    monkeypatch.setattr(provider, "sbx", audit_sbx(calls, [], ["example.org:443"]))
+    await cleanup(interrupted=True)
     assert calls == [("rm", "-f", "vm1")]
 
 
