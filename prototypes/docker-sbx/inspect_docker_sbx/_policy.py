@@ -79,10 +79,22 @@ def foreign_grants(rules: list[Rule], sandbox: str) -> list[str]:
     ]
 
 
-def scoped_grants(rules: list[Rule], sandbox: str) -> set[tuple[str, str]]:
-    """(resource_type, resource) pairs of allow rules scoped to `sandbox`."""
+Grant = tuple[str, str, tuple[str, ...]]
+"""(resource_type, resource, sorted HTTP methods) of one allow rule."""
+
+
+def scoped_grants(rules: list[Rule], sandbox: str) -> set[Grant]:
+    """What the allow rules scoped to `sandbox` grant, methods included.
+
+    Methods matter: a second rule for a granted host that allows POST widens
+    egress without adding a destination.
+    """
     return {
-        (str(rule.get("resource_type")), resource)
+        (
+            str(rule.get("resource_type")),
+            resource,
+            tuple(sorted(str(m).upper() for m in rule.get("methods") or ())),
+        )
         for rule in rules
         if _is_egress_allow(rule) and rule.get("scope") == f"sandbox:{sandbox}"
         for resource in rule.get("resources") or []

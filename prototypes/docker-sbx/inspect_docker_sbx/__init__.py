@@ -1,7 +1,8 @@
 """Inspect sandbox provider: each sample's Compose project in its own Docker Sandboxes microVM.
 
 Usage: `sandbox=("docker-sbx", "compose.yaml")`. Egress is declared in the
-Compose file under `x-inspect-sbx.allow` and granted to that sample's VM only.
+Compose file under `x-inspect_docker_sbx.allow_domains` and granted to that
+sample's VM only.
 """
 
 import json
@@ -10,6 +11,7 @@ import os
 import platform
 import re
 import shutil
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -36,8 +38,11 @@ from inspect_ai.util import (
 
 from ._compose import (
     DEFAULT_MEMORY,
+    MAX_COPY_BYTES,
     SbxSettings,
+    domain_matches,
     guest_compose,
+    host_copies,
     memory_bytes,
     read_settings,
     service_images,
@@ -52,6 +57,8 @@ PREFIX = "inspect-sbx-"
 GUEST_DIR = "/home/agent/inspect-sbx"
 GUEST_COMPOSE = f"{GUEST_DIR}/compose.json"
 GUEST_CA = f"{GUEST_DIR}/proxy-ca.pem"
+GUEST_FILES = f"{GUEST_DIR}/files"
+"""Where copies of host files named by the Compose project go in the VM."""
 COMPOSE = ["docker", "compose", "-p", "inspect", "-f", GUEST_COMPOSE]
 ALLOWED_METHODS = "GET,HEAD"
 MIN_SBX_VERSION = (0, 55, 0)
@@ -67,10 +74,15 @@ class SbxError(RuntimeError):
     pass
 
 
-async def sbx(*args: str, timeout: int = 120, input: str | None = None) -> str:
+async def sbx(
+    *args: str,
+    timeout: int = 120,
+    input: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
     """Run the sbx CLI and return stdout, raising on failure."""
     result = await subprocess(
-        ["sbx", "--no-input", *args], input=input, timeout=timeout
+        ["sbx", "--no-input", *args], input=input, timeout=timeout, env=env
     )
     if not result.success:
         raise SbxError(f"sbx {' '.join(args[:3])}: {result.stderr or result.stdout}")
@@ -118,7 +130,7 @@ async def check_global_policy() -> None:
 
 
 async def grant_egress(name: str, allow: tuple[str, ...]) -> None:
-    """Grant HTTPS GET/HEAD to `allow` for one VM, then verify the effective policy."""
+    """Grant HTTPS GET/HEAD to the `allow` domains for one VM, then verify it."""
     rules = (await sbx_json("policy", "ls", name))["rules"]
     if not has_global_deny_all(rules):
         raise SbxError(f"{name}: global policy is no longer deny-all")
@@ -135,12 +147,10 @@ async def grant_egress(name: str, allow: tuple[str, ...]) -> None:
             ",".join(f"{h}:443" for h in allow),
         )  # fmt: skip
 
-    rules = (await sbx_json("policy", "ls", name))["rules"]
-    if foreign := foreign_grants(rules, name):
-        raise SbxError(f"{name}: inherited egress grants: {'; '.join(foreign)}")
-    expected = {("http", f"{h}:443") for h in allow}
-    if (actual := scoped_grants(rules, name)) != expected:
-        raise SbxError(f"{name}: scoped grants {sorted(actual)} != {sorted(expected)}")
+    if problems := grant_problems(
+        (await sbx_json("policy", "ls", name))["rules"], name, allow
+    ):
+        raise SbxError(f"{name}: {'; '.join(problems)}")
 
     async def decision(*args: str) -> dict[str, Any]:
         result = await subprocess(
@@ -167,13 +177,56 @@ async def grant_egress(name: str, allow: tuple[str, ...]) -> None:
             )
         return out
 
-    for h in allow:
+    for domain in allow:
+        h = domain.replace("*.", "inspect-check.", 1)
         if not (await decision("http", f"https://{h}/simple/"))["allowed"]:
             raise SbxError(f"{name}: GET https://{h}/ is not allowed after granting it")
         if (await decision("http", "--method", "POST", f"https://{h}/"))["allowed"]:
             raise SbxError(f"{name}: POST https://{h}/ is allowed")
     if (await decision("http", CONTROL_URL))["allowed"]:
         raise SbxError(f"{name}: control URL {CONTROL_URL} is allowed")
+
+
+def grant_problems(
+    rules: list[dict[str, Any]], name: str, allow: tuple[str, ...]
+) -> list[str]:
+    """Ways the rules applying to VM `name` differ from the grant for `allow`."""
+    problems = [
+        f"egress grant not made by docker-sbx: {g}" for g in foreign_grants(rules, name)
+    ]
+    expected = {("http", f"{d}:443", tuple(ALLOWED_METHODS.split(","))) for d in allow}
+    if (actual := scoped_grants(rules, name)) != expected:
+        problems.append(f"scoped grants {sorted(actual)} != {sorted(expected)}")
+    return problems
+
+
+def egress_outside_grant(log: dict[str, Any], allow: tuple[str, ...]) -> list[str]:
+    """Destinations a VM's policy log shows were allowed but not granted."""
+    unexpected = set()
+    for entry in log.get("allowed") or []:
+        host, _, port = str(entry.get("host", "")).rpartition(":")
+        if port != "443" or not any(domain_matches(d, host) for d in allow):
+            unexpected.add(str(entry.get("host")))
+    return sorted(unexpected)
+
+
+async def audit_egress(name: str, allow: tuple[str, ...]) -> list[str]:
+    """Check a finished sample's egress against its grant.
+
+    The grant is verified at sample start, but a global rule or an approval added
+    during the sample would widen egress unseen. The VM is stopped first, so
+    nothing reaches the network between this check and removal. The policy log
+    records only `host:port`, so the rules are checked again as well: that is
+    where a wider rule for a granted domain (more methods, or a TCP rule that
+    permits domain fronting) shows up, if it is still in place.
+    """
+    await sbx("stop", name, timeout=120)
+    problems = grant_problems(
+        (await sbx_json("policy", "ls", name))["rules"], name, allow
+    )
+    log = await sbx_json("policy", "log", name, "--limit", "0")
+    problems += [f"allowed {h}" for h in egress_outside_grant(log, allow)]
+    return problems
 
 
 async def check_sbx_version() -> None:
@@ -227,6 +280,8 @@ class Prepared:
     images_tar: Path
     guest_compose: str
     kit: str
+    files_tar: Path | None = None
+    """Copies of the host files the project names, extracted under GUEST_DIR."""
 
 
 _prepared: dict[str, Prepared] = {}
@@ -249,15 +304,52 @@ async def _prepare(compose: str, kit: str) -> Prepared:
     await host(*base, "pull", "--ignore-buildable", "--policy", "missing", timeout=1800)
     await host(*base, "build", timeout=3600)
     images = service_images(config, project)
-    guest = guest_compose(config, images, GUEST_CA)
+    copies = host_copies(config, GUEST_FILES)
+    guest = guest_compose(config, images, GUEST_CA, copies)
     tmp = Path(tempfile.mkdtemp(prefix="inspect-sbx-"))
-    tar = tmp / "images.tar"
-    tags = []
-    for image in sorted(set(images.values())):
-        tags.append(transfer_tag(image))
-        await host("docker", "tag", image, tags[-1])
-    await host("docker", "save", "-o", str(tar), *tags, timeout=1800)
-    return Prepared(settings, tar, json.dumps(guest), kit)
+    try:
+        files_tar = None
+        if copies:
+            files_tar = tmp / "files.tar"
+            await anyio.to_thread.run_sync(_archive, copies, files_tar)
+        tar = tmp / "images.tar"
+        tags = []
+        for image in sorted(set(images.values())):
+            tags.append(transfer_tag(image))
+            await host("docker", "tag", image, tags[-1])
+        await host("docker", "save", "-o", str(tar), *tags, timeout=1800)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return Prepared(settings, tar, json.dumps(guest), kit, files_tar)
+
+
+def _archive(copies: dict[str, str], tar_path: Path) -> None:
+    """Archive each host source under its guest path, relative to GUEST_DIR.
+
+    Symlinks inside a copied directory are archived as links, as a bind mount
+    would show them, so nothing outside the named paths is read. Device nodes and
+    FIFOs are refused here rather than failing to extract in every sample.
+    """
+    total = 0
+
+    def check(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        nonlocal total
+        if not (info.isfile() or info.isdir() or info.issym() or info.islnk()):
+            raise ValueError(f"cannot copy {info.name}: not a file, directory or link")
+        total += info.size
+        if total > MAX_COPY_BYTES:
+            raise ValueError(
+                f"host files to copy exceed {MAX_COPY_BYTES >> 20} MiB at {info.name}"
+            )
+        return info
+
+    with tarfile.open(tar_path, "w") as tar:
+        for source, guest in copies.items():
+            arcname = str(PurePosixPath(guest).relative_to(GUEST_DIR))
+            tar.add(
+                Path(source).resolve(), arcname=arcname, recursive=True, filter=check
+            )
 
 
 def _drop_prepared(compose: str) -> None:
@@ -373,6 +465,8 @@ class DockerSbx(SandboxEnvironment):
                 "--cpus", str(settings.cpus), "--memory", settings.memory,
                 "--no-progress", prepared.kit,
                 timeout=600,
+                # Size of the VM's /var/lib/docker volume, read at creation.
+                env={"DOCKER_SANDBOXES_DOCKER_SIZE": settings.disk},
             )  # fmt: skip
             # A local VM otherwise stops ~30s after its last exec session ends,
             # taking the Compose services down between commands. Detached mode
@@ -390,7 +484,7 @@ class DockerSbx(SandboxEnvironment):
                     f"{name} is not running detached (state={info.get('state')}, "
                     f"detached={info.get('detached')}); it would auto-stop when idle"
                 )
-            await grant_egress(name, settings.allow)
+            await grant_egress(name, settings.allow_domains)
             lap("policy")
 
             with prepared.images_tar.open("rb") as tar:
@@ -402,13 +496,25 @@ class DockerSbx(SandboxEnvironment):
                 raise SbxError(f"docker load in {name}: {load.stderr}")
             lap("load_images")
 
-            await sbx(
+            if prepared.files_tar:
+                with prepared.files_tar.open("rb") as tar:
+                    copy = await subprocess_with_stdin(
+                        ["sbx", "--no-input", "exec", "-i", name, "/bin/sh", "-ec",
+                         'mkdir -p "$1" && tar -x -f - -C "$1"', "sh", GUEST_DIR],
+                        tar,
+                    )  # fmt: skip
+                if copy.returncode != 0:
+                    raise SbxError(f"copying host files into {name}: {copy.stderr}")
+
+            docker_bytes = await sbx(
                 "exec", "-i", name, "/bin/sh", "-ec",
                 'mkdir -p "$1" && printf %s "$PROXY_CA_CERT_B64" | base64 -d > "$2" '
-                '&& test -s "$2" && cat > "$3"',
+                '&& test -s "$2" && cat > "$3" '
+                "&& df -P -B1 /var/lib/docker | awk 'NR==2 {print $2}'",
                 "sh", GUEST_DIR, GUEST_CA, GUEST_COMPOSE,
                 input=prepared.guest_compose,
             )  # fmt: skip
+            check_docker_size(name, docker_bytes, settings.disk)
             await sbx(
                 "exec", name, *COMPOSE, "up", "-d", "--wait", "--wait-timeout", "120",
                 timeout=300,
@@ -443,8 +549,23 @@ class DockerSbx(SandboxEnvironment):
         interrupted: bool,
     ) -> None:
         names = {env.as_type(DockerSbx).name for env in environments.values()}
-        for name in names:
-            await _remove(name)
+        prepared = _prepared.get(_compose_path(config))
+        unexpected: dict[str, list[str]] = {}
+        for name in sorted(names):
+            try:
+                if not interrupted and prepared:
+                    allow = prepared.settings.allow_domains
+                    if found := await audit_egress(name, allow):
+                        unexpected[name] = found
+            finally:
+                await _remove(name)
+        if not interrupted and not prepared:
+            raise SbxError("Cannot audit sample egress: the task's settings are gone")
+        if unexpected:
+            raise SbxError(
+                "The sample's egress went beyond its grant (a global rule or an "
+                f"approval added during the sample?): {unexpected}"
+            )
 
     # ------------------------------------------------------------ commands
 
@@ -564,6 +685,18 @@ class DockerSbx(SandboxEnvironment):
                 SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR, None
             )
         return result.stdout.decode() if text else result.stdout
+
+
+def check_docker_size(name: str, df_output: str, disk: str) -> None:
+    """Refuse unless `df` reported a /var/lib/docker no larger than `disk`."""
+    size = df_output.strip()
+    if not size.isdigit() or int(size) == 0:
+        raise SbxError(f"{name}: cannot read the size of /var/lib/docker: {size!r}")
+    if int(size) > memory_bytes(disk):
+        raise SbxError(
+            f"{name}: /var/lib/docker is {size} bytes, larger than disk={disk}; "
+            "sbx ignored DOCKER_SANDBOXES_DOCKER_SIZE"
+        )
 
 
 async def subprocess_with_stdin(args: list[str], stdin: Any) -> ExecResult[str]:

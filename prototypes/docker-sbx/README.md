@@ -33,18 +33,30 @@ cost (see [Results on macOS](#results-on-macos)).
   - Tools that ignore the proxy settings get no egress at all, so the allowlist fails
     closed.
   - Host loopback services, cloud metadata, UDP and raw TCP are blocked.
+  - At the end of each sample the provider stops the VM and audits it on the host. The
+    VM's rules must still match the grant, methods included, and its policy log must
+    show no destination outside it. A failed audit makes the sample error. Examples
+    this catches: an approval, or a global rule added mid-run.
   - The docker provider cannot allowlist hosts without extra enforcement.
-- **Host files and Docker privileges.** The VM has no host share. A bind mount, the
-  Docker socket or `privileged` in a task's Compose file reaches the sample's VM, not the
-  workstation.
+- **Host files and Docker privileges.** The VM has no host mounts. `privileged`, or the
+  Docker socket inside the VM, reaches only that VM. A bind of the host's Docker socket is
+  refused. Read-only bind mounts and file-based configs and secrets are copied into the
+  VM. Paths that hold credentials or sbx state are refused, and so are copies over
+  1 GiB.
+  - Files a task names are copied into a VM that may have egress. Only unnamed host
+    files are out of reach.
+  - Each VM still has a virtio-fs device backed by the host's `/`. A path filter in the
+    host-side VM process reduces it to an empty, read-only directory (finding 9).
 - **Scope of a container escape.** An escape lands in a throwaway VM with its own kernel
   and engine. This matters on macOS as well as Linux: an escape into Docker Desktop's VM
   reaches `/Users` and the user's other containers.
-- **Workstation availability.** Each sample gets a hard CPU and memory budget, plus its
-  own kernel resources. Disk use is not capped as far as we know.
-- **Compatibility.** Compose runs unchanged inside the VM. A two-service eval with a
-  built image and a pinned image works, as do exec, files, users, timeouts and
-  cancellation.
+- **Workstation availability.** Each sample gets a hard budget for CPU, memory and the
+  disk behind its Docker engine (`disk`, default 10 GiB), plus its own kernel resources.
+  The VM's root filesystem is a further 20 GiB overlay.
+- **Compatibility.** Compose runs unchanged inside the VM. These work:
+  - a two-service eval with a built image and a digest-pinned image;
+  - a read-only bind mount;
+  - exec, files, users, timeouts and cancellation.
 
 **What counts against it.**
 
@@ -54,13 +66,21 @@ cost (see [Results on macOS](#results-on-macos)).
   frequent, the runtime is proprietary, and Docker sign-in is required.
 - **Machine-wide state.** Per-sandbox egress rules are added on top of the global
   policy, so the provider needs the global policy to be deny-all with no grants. That
-  conflicts with anyone who also uses sbx day to day with the Balanced preset. Policy
-  profiles, which could have separated the two, come only from org governance.
+  conflicts with anyone who also uses sbx day to day with the Balanced preset. Two ways
+  round it don't work:
+  - Policy profiles could have separated the two, but they come only from org
+    governance.
+  - A per-VM `deny **` also overrides the VM's own allow rules (tested).
+
+  Other machine-wide state:
   - Risky host features (browser, clipboard, SSH agent forwarding, Remote Control) are
     machine-wide settings. There are 62 settings and the number is growing. We refuse
     only on the known-dangerous ones, so users must review new features themselves.
   - Blocked requests show up as approval prompts. Users must ignore them, because
-    approving one widens egress mid-run.
+    approving one widens egress mid-run. The end-of-sample audit catches this after the
+    fact, but it cannot prevent the request from going through. One case it misses: a
+    wider rule for a granted domain that is removed again before the sample ends. The
+    policy log records only `host:port`, not the method.
 - **Behaviour built for interactive use.** VMs stop automatically 30s after the last
   session ends. Detached mode prevents this, but VMs then survive a hard kill until
   cleanup (`python cleanup.py`).
@@ -72,15 +92,15 @@ cost (see [Results on macOS](#results-on-macos)).
   - Each sample uses about 1 GiB, which gives a default concurrency of 11 on this box.
   - Images are built on the host engine and loaded into every VM.
 - **Gaps.**
-  - Host bind mounts are refused; copying the files in at sample start would fix this.
+  - Writable bind mounts are refused, because the copy in the VM is never written back.
   - There is no `connection()`, port publishing or `exec_remote`.
   - Windows and org governance are untested.
 
 **Open questions:**
 
-- What does the unmounted `host` virtio-fs share in each VM expose? See finding 9.
-- Can the global deny-all requirement be avoided?
 - How common is domain fronting? This decides whether TCP rules are acceptable.
+- Would Docker document the `host` virtio-fs share and its path filter (finding 9)? The
+  filter is now the only thing between a VM escape and the user's files.
 - Should this be an extension package rather than core? The repo's contribution policy
   says new providers default to extensions.
 
@@ -192,15 +212,51 @@ The provider takes a Compose file: `sandbox=("docker-sbx", "compose.yaml")`. Set
 go in a top-level extension, which Compose ignores:
 
 ```yaml
-x-inspect-sbx:
-  allow: [pypi.org, files.pythonhosted.org]   # omit or [] for offline
+x-inspect_docker_sbx:
+  allow_domains: [pypi.org, files.pythonhosted.org]   # omit or [] for offline
   cpus: 2
   memory: 2g
+  disk: 10g   # the VM's /var/lib/docker: images, containers and volumes
 ```
 
-`allow` takes plain hostnames. Each one becomes a VM-scoped HTTP rule for GET and HEAD
-on port 443. pip also needs `files.pythonhosted.org`, where the wheels are served, so
-`pypi.org` on its own is not enough.
+The extension and key names follow the docker provider (`x-inspect_docker_sandbox`)
+and the k8s provider (`x-inspect_k8s_sandbox.allow_domains`).
+
+- **`allow_domains`** takes lowercase public domain names. Each becomes a VM-scoped
+  HTTP rule for GET and HEAD on port 443.
+  - IP literals are refused, as are local names such as `*.internal`, `*.local` and
+    `*.localhost`. Otherwise a task could grant cloud metadata or
+    `host.docker.internal`.
+  - pip also needs `files.pythonhosted.org`, where the wheels are served, so `pypi.org`
+    on its own is not enough.
+  - A leading `*.` matches exactly one label, as sbx matches it: `*.pythonhosted.org`
+    matches `files.pythonhosted.org`, but neither `pythonhosted.org` nor
+    `a.b.pythonhosted.org`.
+- **`disk`** is checked inside the VM after creation. The provider sets it through
+  `DOCKER_SANDBOXES_DOCKER_SIZE`, so the user's `sandbox.disk.dockerVolume` setting does
+  not apply.
+
+**Host files.** A bind mount must be `read_only`. The provider copies it into the VM
+(`/home/agent/inspect-sbx/files/<n>`) at sample start and rewrites the source. It copies
+file-based `configs` and `secrets` the same way.
+- A writable bind mount is refused: writes would land in the VM's copy and never reach
+  the host. So is `volumes_from: [svc:rw]` on a service that has bind mounts.
+- Symlinks inside a copied directory are copied as links, as a bind mount would show
+  them. Nothing outside the named paths is read.
+- These sources are refused:
+  - anything that is neither a regular file nor a directory, such as the Docker socket;
+  - device nodes and FIFOs inside a copied directory;
+  - copies totalling more than 1 GiB;
+  - `/` and the home directory;
+  - paths under `/proc`, `/sys` or `/dev`;
+  - any path overlapping a credentials or sbx state directory in the home directory,
+    such as `~/.ssh`, `~/.aws`, `~/.docker`, `~/.sbx` or `~/.local/state/sandboxes`.
+
+  Copied files sit in a VM that may have egress, so the last two rules mirror sbx's own
+  `mounts.allowSensitiveState` guard.
+
+The copy is archived once per task, so changes to the host files during a run are not
+seen.
 
 ## How a sample runs
 
@@ -219,7 +275,7 @@ on port 443. pip also needs `files.pythonhosted.org`, where the wheels are serve
    - **Settings:** a denylist of settings known to be dangerous for evals, reviewed
      against sbx 0.56.0. Each must be off: the browser, all clipboard settings,
      Claude-in-Chrome, Remote Control, SSH agent forwarding, plaintext secret
-     injection, and a `shell` kit shortcut. If one of them is missing from
+     injection, mounts over sbx's own state, and a `shell` kit shortcut. If one of them is missing from
      `sbx settings ls` (for example after a rename), the eval fails. Other settings are
      not checked. **Users are responsible for reviewing features added by new sbx
      releases and disabling any that are unsafe.** sbx 0.56.0 has 62 settings.
@@ -231,12 +287,19 @@ on port 443. pip also needs `files.pythonhosted.org`, where the wheels are serve
    Settings and secrets are checked again before each VM is created.
 4. Run `docker compose config`, `pull` and `build` on the **host** engine.
 5. Tag each image with a plain transfer tag and `docker save` them to one tarball.
+   Archive the host files the project names into a second tarball.
 
 **Each sample:**
 
-1. `sbx create docker.io/sbx/shell@sha256:<pinned> --name inspect-sbx-<id> --skills off --static-mcp none --cpus --memory`.
-   No workspace path is given, so nothing is mounted. `sbx inspect` then confirms
-   `host_mounts` and `runtime_mounts` are empty.
+1. Create the VM with no workspace path, so nothing is mounted. The disk size goes in
+   the environment:
+
+   ```sh
+   DOCKER_SANDBOXES_DOCKER_SIZE=<disk> sbx create docker.io/sbx/shell@sha256:<pinned> \
+     --name inspect-sbx-<id> --skills off --static-mcp none --cpus <n> --memory <size>
+   ```
+
+   `sbx inspect` then confirms `host_mounts` and `runtime_mounts` are empty.
 2. Switch the VM to detached mode (`sbx run -d --name <vm>`). `sbx inspect` must then
    report `detached: true` and `state: running`, or the sample fails. See finding 3.
 3. Grant egress, then re-verify it:
@@ -244,15 +307,28 @@ on port 443. pip also needs `files.pythonhosted.org`, where the wheels are serve
      scoped grants must equal the requested set.
    - `sbx policy check http` must allow GET, deny POST, deny a control URL, and report
      governance inactive.
-4. Stream the image tarball into the VM's private engine with `sbx exec -i <vm> docker load`.
-5. Write the proxy CA and the rewritten Compose file into the VM, then run
-   `docker compose up --wait`. The rewritten file has no builds, sets
-   `pull_policy: never`, and gives every service the proxy env and CA.
+4. Stream the image tarball into the VM's private engine with
+   `sbx exec -i <vm> docker load`. Stream the host-file tarball through `tar -x`.
+5. Write the proxy CA and the rewritten Compose file into the VM. Check that
+   `/var/lib/docker` is no larger than `disk`. Then run `docker compose up --wait`. The
+   rewritten file has no builds, sets `pull_policy: never`, and gives every service the
+   proxy env and CA.
 6. Run `exec`, `read_file` and `write_file` through
    `sbx exec <vm> docker exec <container> ...`. The container ID is resolved once per
    service, because `docker compose exec` adds about 60 ms per call.
-7. Clean up with `sbx rm -f <vm>`, which also removes the VM's scoped rules and pending
-   approvals.
+7. Unless the sample was interrupted, audit its egress:
+   1. `sbx stop <vm>` (about 0.2s), so nothing reaches the network between the audit
+      and removal.
+   2. Re-read `sbx policy ls <vm>`. There must be no foreign grants, and the scoped
+      grants must equal the requested domains with exactly GET and HEAD.
+   3. Read `sbx policy log <vm> --limit 0`; 0 means all entries. Every allowed
+      destination must be port 443 on a granted domain.
+8. Remove the VM with `sbx rm -f <vm>`, which also removes its scoped rules and pending
+   approvals. Removal happens even if the audit fails or raises. A failed audit then
+   raises from sample cleanup, which Inspect records as a sample error.
+   - With `retry_on_error`, the sample may be retried and pass. The failed attempt
+     stays in the log's error retries.
+   - `fail_on_error` tolerance can absorb the error.
 
 ## Results on this box
 
@@ -278,6 +354,17 @@ Docker 29.10.1 and Compose v5.8.1.
   daemon logged no auto-stop for either VM.
 - Machine-wide grant test: adding `sbx policy allow network example.org:443` (global)
   made `task_init` refuse with the rule ID. The rule was removed afterwards.
+- Mid-run grant test (2026-12-14): a global `allow network github.com:443` was added
+  while a sample idled, after its start-up checks. The probe then reached github.com.
+  The end-of-sample audit made the sample error. It reported two problems: the global
+  rule (`egress grant not made by docker-sbx: allow network github.com:443 …`) and the
+  log entry (`allowed github.com:443`). A 4-sample run with no change passed the same
+  audit. The rule was removed afterwards; removing it with `--no-input` needs `--force`.
+- Host files, disk and wildcards (2026-12-14):
+  - `web_server` serves a read-only bind mount (`./site`), copied into the VM.
+  - Writing to the mount fails inside the container.
+  - `disk: 4g` gave a 4 GiB `/var/lib/docker`.
+  - A variant with `allow_domains: [pypi.org, '*.pythonhosted.org']` passed the probe.
 
 The probe (`probe.py`) checks each of these from inside `agent`. The solver also
 cross-checks the host's `sbx policy log`.
@@ -357,7 +444,9 @@ reaches today:
    "implicit fallback when no applicable policy decides". Any global, kit or org allow
    also applies to our VMs. Explicit denies win over allows. That is why the provider
    refuses to run on anything except deny-all with no global grants. It checks at task
-   start and again for every VM after the grant.
+   start and again for every VM after the grant. A per-VM deny cannot stand in for the
+   global one. With `deny network **` and an HTTP allow for `pypi.org` both scoped to
+   one VM, `policy check` denied pypi.org ("Denied by local rule").
 2. **Host-name TCP rules do not limit egress to one site.** With
    `allow network pypi.org:443`, a client can connect to any IP with SNI `pypi.org`. The
    proxy re-resolves the name, so the IP is not a bypass. But an inner
@@ -392,25 +481,27 @@ reaches today:
    Approving one in the TUI would widen that VM's egress mid-run, or open a URL in the
    host browser. They are discarded when the VM is removed, but a user watching
    `sbx tui` during an eval sees a stream of prompts. The policy check at sample start
-   cannot detect a later approval.
+   cannot detect a later approval. The end-of-sample audit of `sbx policy log` does, and
+   fails the sample.
 5. **Images.** Building and pulling happen on the **host's everyday engine**, so
    Dockerfile `RUN` steps run outside the VM boundary. That matches today's Docker
    provider, but the design doc may want to say so explicitly. The alternative is
    building in the guest, which needs registry egress per VM and loses the build cache
    on every `sbx rm`. `docker save`/`load` drops repository digests, so digest-pinned
    references failed until images were given transfer tags.
-6. **Host paths are rejected.** Compose bind mounts and file-based `configs`/`secrets`
-   are refused with an error, because those paths would refer to the VM's filesystem.
-   Named volumes work, since they live in the VM's engine. The refusal is about
-   compatibility, not security. The security property comes from the VM having no host
-   share (`host_mounts` is empty), so a bind, the Docker socket or `privileged` in a
-   task's Compose file reaches the sample's VM, not the workstation. A task that
-   legitimately needs host files has two options:
-   - **Copy in at sample start:** stream a tar of the declared directory into the VM and
-     rewrite the bind to the guest path. The VM stays mountless. A read-only mount
-     becomes a snapshot, and a writable one would not write back to the host.
-   - **Mount it into the VM:** `sbx create shell PATH:ro`. This reintroduces a host share
-     over virtio-fs, the component behind the 0.42.0 macOS escape fix.
+6. **Host paths are copied, not mounted.** Inside the VM, a Compose bind path refers to
+   the VM's filesystem. The provider therefore copies read-only bind mounts and
+   file-based `configs`/`secrets` in at sample start, and refuses writable binds (see
+   [Task configuration](#task-configuration)). Named volumes work, since they live in
+   the VM's engine.
+
+   The security property comes from the VM having no host mounts. `privileged`, or the
+   Docker socket inside the VM, reaches the sample's VM, not the workstation. Copying
+   keeps the VM free of mounts, but whatever a task names is copied in. That is why
+   credential and sbx state directories are refused.
+
+   The alternative, `sbx create shell PATH:ro`, would expose a host directory through
+   the share described in finding 9, widening its path filter.
 7. **Host integrations, and what a Compose container can reach without escaping.**
    The agent runs in a container, but every container that has network access talks to
    the sandbox proxy at `gateway.docker.internal:3128`. Besides forwarding traffic, that
@@ -437,19 +528,48 @@ reaches today:
 
    The provider requires the known-dangerous settings to be off; see "How a sample
    runs". It does not check settings added by later sbx releases.
+
+   Four settings that are on by default were reviewed and left alone:
+   - **`sandbox.fuse`** gives `/dev/fuse` and SYS_ADMIN inside the VM. That matters only
+     after an escape, which already gives root in the VM.
+   - **`model.server.enabled`** runs a model server on the host. It is unreachable from
+     a sample under deny-all.
+   - **`kit.allowLocalKits`** does not matter, because the kit is pinned by registry
+     digest.
+   - **`platform.allowExperimentalFeatures`** has no reviewed effect on a plain `shell`
+     kit.
+
+   `mounts.allowSensitiveState` is off by default and must stay off. It would let a
+   mount expose sbx's own state and credentials.
 8. **Governance.** If org governance is active, local rules may be ineffective or
    overridden. The provider refuses when `policy check` reports `governance.active`.
    This path is untested here.
-9. **A mountless VM still has two virtio-fs shares.** `sbx inspect` reports no host or
-   runtime mounts. Even so, the daemon logs "virtiofs caching enabled for runtime" for
-   each VM. Inside a throwaway VM on Linux there are two virtio-fs devices:
+9. **A mountless VM still has a virtio-fs share backed by the host's `/`.** `sbx
+   inspect` reports no host or runtime mounts. Even so, the daemon logs "virtiofs
+   caching enabled for runtime" for each VM. A throwaway VM on Linux (sbx 0.56.0) has
+   two virtio-fs devices:
    - tag `bind-10`, mounted read-only at `/etc/resolv.conf`;
    - tag `host`, which is not mounted.
 
-   Root in the VM, which a container escape gives, could mount `host`. What it exposes
-   is not yet known; mounting it to look needs explicit approval. Either way, the
-   host-side virtio-fs service is reachable from every VM. That is the component behind
-   the 0.42.0 macOS escape fix, so "mountless" does not mean "no virtio-fs".
+   The `sbx exec` shell is root-capable: `sudo` gives full capabilities in a privileged
+   container in the VM. From there, a mount syscall on `host` succeeded. `mount(8)` is
+   not installed, but `python3` is.
+   - **What the VM sees:** an empty directory reporting the size of the host's root
+     filesystem (96 GiB).
+   - **Host paths:** direct lookups returned "No such file or directory"
+     (`etc/hostname`, `home/<user>/.ssh`, `tmp`, `proc/self/status`, sbx's state
+     directory). `..` stayed in the guest.
+   - **Writes:** file and symlink creation failed with "Permission denied", even on a
+     read-write mount.
+   - **Host side:** the VM process (`/usr/libexec/docker-docklet`, running as the user)
+     serves the share itself and holds open handles to `/`.
+
+   So the VM-to-host file boundary is a path filter inside a process that runs as the
+   user, over a share rooted at `/`. With no mounts the filter exposes nothing. A bug in
+   it would expose everything the user can read. That is the class of the 0.42.0 macOS
+   fix ("read or modify host files outside the workspace"). The provider cannot remove
+   the device. Keeping VMs mountless keeps the filter at its narrowest. Not checked on
+   macOS.
 
 ## Docker's security position
 
@@ -475,8 +595,9 @@ the VM-to-host interface has had escape-class bugs within the last three months.
 
 ## Not done / unverified
 
-- Windows was not tested. macOS was tested once, on Apple silicon.
-- The unmounted `host` virtio-fs share has not been inspected (finding 9).
+- Windows was not tested. macOS was tested once, on Apple silicon, before the host-file
+  copies, the disk setting and the egress audit were added.
+- The `host` virtio-fs share was inspected on Linux only (finding 9).
 - Images are re-exported per task and loaded per sample (about 2.5s for 2 images). Large
   images will cost more. `sbx` may offer a shared image store; not investigated.
 - No `connection()`, port publishing, or `exec_remote` support.
@@ -484,6 +605,8 @@ the VM-to-host interface has had escape-class bugs within the last three months.
   75% of host RAM divided by the default VM memory (2 GiB). That is 11 on this box.
   Docker publishes no guidance. Tasks that raise `memory` should lower
   `--max-sandboxes`, because the default cannot see a task's config.
-- The policy is checked at setup only. Global policy changes or approvals made during a
-  run are not detected. `sbx policy log` could be read at sample cleanup to flag any
-  allowed destination outside the grant.
+- The egress audit runs at sample cleanup. It detects widened egress after the fact; it
+  does not stop it. Its gaps:
+  - It is skipped for interrupted samples and with `--no-sandbox-cleanup`.
+  - It misses a wider rule for a granted domain that was removed before cleanup.
+  - Whether sbx ever truncates or rotates the policy log is unknown.

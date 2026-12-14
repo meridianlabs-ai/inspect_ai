@@ -1,7 +1,7 @@
 """Checks on sbx host integrations: settings, stored secrets and the VM kit.
 
 Settings are a denylist of features known to be dangerous for evals
-(reviewed against sbx 0.56.0). Other settings are not checked: users are
+(reviewed against sbx 0.56.0 on Linux and macOS). Other settings are not checked: users are
 responsible for reviewing features added by new sbx releases.
 """
 
@@ -16,6 +16,9 @@ REQUIRED_SETTINGS: dict[str, Any] = {
     "clipboard.textCopy": False,
     "clipboard.textPaste": False,
     "ssh.agentForwardingEnabled": False,
+    # Would let a mount expose sbx's own state and credentials. docker-sbx
+    # creates VMs without mounts, but the guard costs nothing to keep.
+    "mounts.allowSensitiveState": False,
     "secret.allowPlaintextHTTP": "none",
     # A shortcut would make `shell` resolve to another kit. The provider pins
     # the kit by digest, but a set shortcut means someone expects otherwise.

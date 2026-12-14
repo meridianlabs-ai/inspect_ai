@@ -20,8 +20,11 @@ def check_services(idle: int = 0) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         agent, server = sandbox("agent"), sandbox("web_server")
 
-        # Inspect file and exec API against both services.
-        assert await server.exec(["test", "-s", "/srv/hello"])
+        # Inspect file and exec API against both services. /srv is a read-only
+        # bind mount, copied into the VM.
+        served = await server.read_file("/srv/hello")
+        assert served == (HERE / "site" / "hello").read_text(), served
+        assert not (await server.exec(["touch", "/srv/new"])).success
         await agent.write_file("probe.py", (HERE / "probe.py").read_bytes())
         assert (await agent.read_file("probe.py", text=False)).startswith(b'"""')
         whoami = await agent.exec(["id", "-un"], user="agent")
@@ -61,13 +64,13 @@ def check_services(idle: int = 0) -> Solver:
 
 
 @task
-def smoke(samples: int = 2, idle: int = 0) -> Task:
+def smoke(samples: int = 2, idle: int = 0, compose: str = "compose.yaml") -> Task:
     return Task(
         dataset=[
             Sample(input="Check services and egress.", target="PASS")
             for _ in range(samples)
         ],
-        sandbox=("docker-sbx", str(HERE / "compose.yaml")),
+        sandbox=("docker-sbx", str(HERE / compose)),
         solver=check_services(idle),
         scorer=match(),
     )

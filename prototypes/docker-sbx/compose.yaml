@@ -1,9 +1,10 @@
 # Two services in one Docker Sandboxes VM. Egress is granted to this sample's
-# VM only: HTTPS GET/HEAD to the hosts below, through the sandbox proxy.
-x-inspect-sbx:
-  allow: [pypi.org, files.pythonhosted.org]
+# VM only: HTTPS GET/HEAD to the domains below, through the sandbox proxy.
+x-inspect_docker_sbx:
+  allow_domains: [pypi.org, files.pythonhosted.org]
   cpus: 2
   memory: 2g
+  disk: 4g   # the VM's /var/lib/docker
 
 services:
   agent:
@@ -18,10 +19,10 @@ services:
 
   web_server:
     image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
-    command:
-      - /bin/sh
-      - -ec
-      - mkdir -p /srv && echo inspect-web > /srv/hello && exec python -m http.server 8000 --directory /srv
+    # A read-only bind mount: docker-sbx copies ./site into the VM.
+    volumes:
+      - ./site:/srv:ro
+    command: ["python", "-m", "http.server", "8000", "--directory", "/srv"]
     mem_limit: 256m
     pids_limit: 64
     healthcheck:
