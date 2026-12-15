@@ -1,6 +1,6 @@
 # Sandbox security: to do
 
-Open questions and ideas that follow on from [docker-sandbox-security.md](docker-sandbox-security.md).
+Open questions and ideas that follow on from [README.md](README.md).
 
 - **bubblewrap to shield Inspect's own files.** Could bubblewrap be used inside containers to shield our files and directories from the agent, e.g. what we inject and the locations we read from and write to in support of `inspect-sandbox-tools`?
 - **A secure sandbox that doesn't run on a laptop.** We started this exercise aiming to improve the situation for near-hobbyist users. We might instead decide to spend effort on a secure sandbox that doesn't run on a laptop, e.g. using AWS Nitro Sandboxes, and tell users that running evals on a laptop is unsafe and they should use this instead, which requires paid infrastructure. [AWS Nitro Sandboxes](https://aws.amazon.com/about-aws/whats-new/2026/11/nitro-sandboxes-eks-ecs-ec2/) (launched November 2026) give each EKS pod, ECS task or EC2 workload its own Nitro Hypervisor VM, at no charge beyond the instances. On EKS this is a [Kubernetes RuntimeClass](https://aws.amazon.com/blogs/containers/aws-nitro-sandboxes-hardware-enforced-workload-isolation-on-amazon-eks/), so it might work with the k8s sandbox with little change.

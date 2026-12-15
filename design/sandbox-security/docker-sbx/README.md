@@ -7,9 +7,9 @@ egress grant is scoped to the sample's VM. The machine-wide sbx policy stays den
 
 ```sh
 # from this directory, with sbx signed in and the global policy set to deny-all
-PYTHONPATH=. uv run --project ../.. --locked inspect eval sample.py --model mockllm/model
-PYTHONPATH=. uv run --project ../.. --locked inspect eval sample.py -T samples=4 --max-sandboxes 4 --model mockllm/model
-PYTHONPATH=. uv run --project ../.. --locked python -m pytest test_provider.py
+PYTHONPATH=. uv run --project ../../.. --locked inspect eval sample.py --model mockllm/model
+PYTHONPATH=. uv run --project ../../.. --locked inspect eval sample.py -T samples=4 --max-sandboxes 4 --model mockllm/model
+PYTHONPATH=. uv run --project ../../.. --locked python -m pytest test_provider.py
 ```
 
 `bench.py` runs the same workload on `docker` and `docker-sbx`; see
@@ -23,7 +23,7 @@ It is not suitable as the default. On macOS it behaved the same as on Linux, wit
 cost (see [Results on macOS](#results-on-macos)).
 
 **What it does better than the docker provider.** References are to the exposures in
-[the design note](../../design/docker-sandbox-security.md).
+[the design note](../README.md).
 
 - **Unexpected network access.** Egress is denied unless allowed, whatever the task's
   Compose file says.
@@ -149,8 +149,8 @@ sbx settings ls --json > ~/sbx-settings-mac.json   # defaults, before any change
 
 # repo checkout on this branch
 uv sync --locked
-cd prototypes/docker-sbx
-PYTHONPATH=. uv run --project ../.. --locked python -m pytest test_provider.py
+cd design/sandbox-security/docker-sbx
+PYTHONPATH=. uv run --project ../../.. --locked python -m pytest test_provider.py
 ```
 
 **Runs.** In a second terminal, start a service on the Mac's loopback interface so that
@@ -158,7 +158,7 @@ the probe's host-loopback checks have something to reach:
 `python3 -m http.server 8765 --bind 127.0.0.1`.
 
 ```sh
-alias ie='PYTHONPATH=. uv run --project ../.. --locked inspect eval'
+alias ie='PYTHONPATH=. uv run --project ../../.. --locked inspect eval'
 
 # 1. Smoke. Expect a refusal listing `sbx settings set ...` commands for any dangerous
 #    setting that is on by default on macOS. Record which, apply them,
@@ -175,18 +175,18 @@ for p in docker docker-sbx; do
   ie bench.py -T provider=$p -T samples=4 --max-sandboxes 4 \
     --model mockllm/model --log-dir logs/bench-$p-4
 done
-PYTHONPATH=. uv run --project ../.. --locked python bench.py logs/bench-*
+PYTHONPATH=. uv run --project ../../.. --locked python bench.py logs/bench-*
 
 # 4. Interrupts. Ctrl-C during a 4-sample run: `sbx ls` should be empty afterwards.
 #    Then `kill -9` the inspect process during a run: VMs remain in `sbx ls`
-#    until `PYTHONPATH=. uv run --project ../.. --locked python cleanup.py`.
+#    until `PYTHONPATH=. uv run --project ../../.. --locked python cleanup.py`.
 ```
 
 Record the following during the runs:
 
 - **Resources:** peak memory in Activity Monitor during the 4-sample run, plus `df -h /`
   before and after. Also record the default concurrency:
-  `PYTHONPATH=. uv run --project ../.. --locked python -c "from inspect_docker_sbx import DockerSbx; print(DockerSbx.default_concurrency())"`.
+  `PYTHONPATH=. uv run --project ../../.. --locked python -c "from inspect_docker_sbx import DockerSbx; print(DockerSbx.default_concurrency())"`.
 - **Mounts:** during the `idle=60` run, run `sbx ls` and `sbx inspect --json <name>`.
   `host_mounts` and `runtime_mounts` should be empty. The provider checks this, but keep
   the output.

@@ -2,7 +2,7 @@
 
 `inspect sandbox cleanup docker-sbx` finds providers only through installed packages'
 entry points, and this prototype runs from source on `PYTHONPATH`, so the CLI does not
-recognise it. Run `PYTHONPATH=. uv run --project ../.. --locked python cleanup.py`.
+recognise it. Run `PYTHONPATH=. uv run --project ../../.. --locked python cleanup.py`.
 """
 
 import anyio

@@ -1,6 +1,6 @@
 # Docker hardening considerations
 
-Docker defaults we could change to make Inspect's Docker sandbox more secure. This follows on from [docker-sandbox-security.md](docker-sandbox-security.md). Nothing here has been tested against real evals yet.
+Docker defaults we could change to make Inspect's Docker sandbox more secure. This follows on from [README.md](README.md). Nothing here has been tested against real evals yet.
 
 | Setting | Docker default | Suggested change | What it costs |
 |---|---|---|---|
