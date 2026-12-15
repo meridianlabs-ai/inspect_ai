@@ -1,0 +1,5 @@
+#!/bin/bash
+# Harness workaround: keep model API keys out of sbx's environment so it cannot
+# offer them for proxy credential injection. The provider should do this itself.
+for v in $(env | grep -oE '^[A-Z0-9_]*(API_KEY|_TOKEN|_SECRET)[A-Z0-9_]*' ); do unset "$v"; done
+exec /usr/bin/sbx "$@"
