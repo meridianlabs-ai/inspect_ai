@@ -2,7 +2,7 @@
 
 Docker defaults we could change to make Inspect's Docker sandbox more secure. This follows on from [README.md](README.md). Nothing here has been tested against real evals yet.
 
-**Design philosophy.** Inspect doesn't stop a user from explicitly opting in to something potentially unsafe. If a Compose file sets `privileged: true`, the risk is the user's to take. Inspect blocks only what is unsafe by default or easy to enable by mistake, such as internet access that Compose turns on when `network_mode` is left out, or a read-only Docker socket mount that looks safe but gives control of the host. A block is an error that fails the sample, naming the setting and the opt-in that allows it. Inspect prefers not issue warnings, as a user may not see them and if there's not a clear fix/way to disable warning, they become blind to all warnings.
+**Design philosophy.** Inspect doesn't stop a user from explicitly opting in to something potentially unsafe. If a Compose file sets `privileged: true`, the risk is the user's to take. Inspect blocks only what is unsafe by default or easy to enable by mistake, such as internet access that Compose turns on when `network_mode` is left out, or a read-only Docker socket mount that looks safe but gives control of the host. A block is an error that fails the sample, naming the setting and the opt-in that allows it. Inspect prefers not to issue warnings, as a user may not see them and if there's not a clear fix/way to disable warning, they become blind to all warnings.
 
 | Setting | Docker default | Suggested change | What it costs |
 |---|---|---|---|
