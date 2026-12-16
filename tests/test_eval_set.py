@@ -824,6 +824,12 @@ def test_log_dir_file_write_matches_a_plain_open(
     ).stat().st_mode
     assert [path.name for path in (tmp_path / "made").iterdir()] == ["new"]
 
+    # a rewrite is of the same file
+    inode = (tmp_path / "made" / "new").stat().st_ino
+    write_log_dir_file(str(tmp_path / "made" / "new"), b"[]")
+    assert (tmp_path / "made" / "new").read_bytes() == b"[]"
+    assert (tmp_path / "made" / "new").stat().st_ino == inode
+
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     write_log_dir_file("~/home/name", b"{}")
@@ -966,7 +972,79 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
-def test_log_dir_file_write_on_windows_renames(
+@pytest.mark.parametrize("referent_exists", [True, False])
+def test_log_dir_file_write_without_a_no_follow_open(
+    tmp_path: Path, referent_exists: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+
+    # a new file is made, and a rewrite is of the same file
+    target = tmp_path / "made" / "logs.json"
+    write_log_dir_file(str(target), b"old, and longer")
+    inode = target.stat().st_ino
+    write_log_dir_file(str(target), b"{}")
+    assert target.read_bytes() == b"{}" and target.stat().st_ino == inode
+    assert [path.name for path in target.parent.iterdir()] == ["logs.json"]
+
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, "logs.json", referent_exists)
+    with pytest.raises(OSError, match="symbolic link"):
+        write_log_dir_file(str(log_dir / "logs.json"), b"{}")
+    _assert_link_not_followed(referent, referent_exists)
+    assert (log_dir / "logs.json").is_symlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
+def test_log_dir_file_write_without_a_no_follow_open_checks_the_open_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+    log_dir = tmp_path / "logs"
+    target = log_dir / "logs.json"
+    real_open = os.open
+    after_open: list[Callable[[], object]] = []
+
+    def open_then_change(path: Any, flags: int, mode: int = 0o777) -> int:
+        fd = real_open(path, flags, mode)
+        if str(path) == str(target) and after_open:
+            after_open.pop()()
+        return fd
+
+    monkeypatch.setattr(os, "open", open_then_change)
+
+    # the open follows a link, and the link is then swapped for a file
+    referent = _link_metadata_file(log_dir, "logs.json", referent_exists=True)
+
+    def swap_link_for_file() -> None:
+        target.unlink()
+        target.write_bytes(b"decoy")
+
+    after_open.append(swap_link_for_file)
+    with pytest.raises(OSError, match="replaced"):
+        write_log_dir_file(str(target), b"{}")
+    assert target.read_bytes() == b"decoy"
+    _assert_link_not_followed(referent, referent_exists=True)
+
+    # the open is of the file, and the file is then swapped for a link
+    def swap_file_for_link() -> None:
+        _link_metadata_file(log_dir, "logs.json", referent_exists=True)
+
+    after_open.append(swap_file_for_link)
+    with pytest.raises(OSError, match="symbolic link"):
+        write_log_dir_file(str(target), b"{}")
+    _assert_link_not_followed(referent, referent_exists=True)
+
+    # the name is removed once the file is open
+    target.unlink()
+    target.write_bytes(b"old")
+    after_open.append(target.unlink)
+    with pytest.raises(OSError, match="replaced"):
+        write_log_dir_file(str(target), b"{}")
+    assert not target.exists() and not after_open
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
+def test_log_dir_file_write_without_a_no_follow_open_or_a_file_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delattr(os, "O_NOFOLLOW")
@@ -974,47 +1052,19 @@ def test_log_dir_file_write_on_windows_renames(
     target.write_bytes(b"old")
     inode = target.stat().st_ino
 
-    # Windows refuses the rename while another handle has the file open
-    refusals = 0
-    replace = os.replace
+    def without_identity(result: os.stat_result) -> os.stat_result:
+        return os.stat_result((result[0], 0, *result[2:10]))
 
-    def refuse_then_replace(src: str, dst: str) -> None:
-        nonlocal refusals
-        if refusals > 0:
-            refusals -= 1
-            raise PermissionError("in use")
-        replace(src, dst)
+    real_fstat, real_lstat = os.fstat, os.lstat
+    monkeypatch.setattr(os, "fstat", lambda fd: without_identity(real_fstat(fd)))
+    monkeypatch.setattr(
+        os, "lstat", lambda path, **kw: without_identity(real_lstat(path, **kw))
+    )
 
-    monkeypatch.setattr(os, "replace", refuse_then_replace)
-    monkeypatch.setattr("inspect_ai.log._file.time.sleep", lambda seconds: None)
-    monkeypatch.setattr("inspect_ai.log._file._WRITE_ATTEMPTS", 3)
-
-    refusals = 2
+    # the open file cannot be told from another, so the file is renamed in
     write_log_dir_file(str(target), b"{}")
     assert target.read_bytes() == b"{}" and target.stat().st_ino != inode
     assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
-
-    refusals = 3
-    with pytest.raises(PermissionError):
-        write_log_dir_file(str(target), b"[]")
-    assert target.read_bytes() == b"{}"
-    assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
-
-    # a link is refused by a check; one made after the check is replaced
-    log_dir = tmp_path / "logs"
-    referent = _link_metadata_file(log_dir, "logs.json", referent_exists=True)
-    with pytest.raises(OSError, match="symbolic link"):
-        write_log_dir_file(str(log_dir / "logs.json"), b"{}")
-    (log_dir / "logs.json").unlink()
-
-    def link_then_replace(src: str, dst: str) -> None:
-        _link_metadata_file(log_dir, "logs.json", referent_exists=True)
-        replace(src, dst)
-
-    monkeypatch.setattr(os, "replace", link_then_replace)
-    write_log_dir_file(str(log_dir / "logs.json"), b"{}")
-    assert not (log_dir / "logs.json").is_symlink()
-    _assert_link_not_followed(referent, referent_exists=True)
 
 
 def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:

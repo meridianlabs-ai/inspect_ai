@@ -29,8 +29,7 @@ Known trade-offs (accepted):
   cleaned up; this module raises the error as-is, and the log recorders
   handle it by skipping intermediate snapshot flushes (with a warning —
   the next flush retries naturally) while final writes still fail the
-  task. On Windows, writes of the other log directory files try again
-  for a short time (``write_log_dir_file``).
+  task.
 
 Scope: local filesystem only. Remote stores (S3, Azure, GCS) already
 provide atomic uploads at the provider level (S3 ``PutObject``, Azure
@@ -109,6 +108,52 @@ def link_refused(path: str) -> OSError:
     )
 
 
+def _open_existing_unfollowed(path: str) -> int | None:
+    """Open an existing file for writing where no open refuses a link.
+
+    Windows has no ``O_NOFOLLOW``, and a check for a link before the open
+    would leave a gap in which one could be made. So the file is opened
+    without being created or truncated, which changes nothing in a file
+    that a link led to, and the open file is then compared with the entry
+    at ``path``. It is truncated only when that entry is not a link and is
+    the file that was opened. The write goes to the open file, whatever is
+    done to the name afterwards.
+
+    Returns:
+        The file descriptor, or ``None`` when the file cannot be opened this
+        way: it does not exist, or the filesystem gives files no identity
+        to compare.
+
+    Raises:
+        OSError: ``path`` is a symbolic link, or no longer names the file
+            that was opened.
+    """
+    try:
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        opened = os.fstat(fd)
+        try:
+            entry = os.lstat(path)
+        except FileNotFoundError:
+            entry = None
+        if entry is not None and stat.S_ISLNK(entry.st_mode):
+            raise link_refused(path)
+        if entry is None or not os.path.samestat(entry, opened):
+            raise OSError(
+                f"{path} was replaced while it was being opened, so it was not written."
+            )
+        if opened.st_ino == 0:
+            os.close(fd)
+            return None
+        os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO]:
     """Open a local file for writing as a plain open does, refusing a link.
@@ -118,9 +163,10 @@ def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO
     A symbolic link at ``path`` is refused by the open itself
     (``O_NOFOLLOW``), so no link made before the open is written through.
 
-    Windows has no such open. There the file is written with
-    :func:`atomic_write`, which refuses a link it finds and replaces one made
-    after its check, so the file is a new file after each write.
+    Windows has no such open. There an existing file is opened and checked
+    by :func:`_open_existing_unfollowed`, and a file that cannot be opened
+    that way is written by :func:`atomic_write`, whose rename never follows
+    a link.
 
     Args:
         path: Absolute local path of the file.
@@ -129,22 +175,26 @@ def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO
     Raises:
         OSError: ``path`` is a symbolic link.
     """
-    if not hasattr(os, "O_NOFOLLOW"):
-        with atomic_write(path, fsync=False, make_parents=make_parents) as f:
-            yield f
-        return
-
     if make_parents:
         os.makedirs(Path(path).parent, exist_ok=True)
-    # the flags of a plain open for writing, and no link followed at the name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    try:
-        fd = os.open(path, flags, 0o666)
-    except OSError as ex:
-        # the check after the failed open only chooses the message
-        if os.path.islink(path):
-            raise link_refused(path) from ex
-        raise
+
+    if hasattr(os, "O_NOFOLLOW"):
+        # the flags of a plain open for writing, and no link followed at the name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+        try:
+            fd = os.open(path, flags, 0o666)
+        except OSError as ex:
+            # the check after the failed open only chooses the message
+            if os.path.islink(path):
+                raise link_refused(path) from ex
+            raise
+    else:
+        existing = _open_existing_unfollowed(path)
+        if existing is None:
+            with atomic_write(path, fsync=False, make_parents=False) as f:
+                yield f
+            return
+        fd = existing
     with os.fdopen(fd, "wb") as f:
         yield cast(BinaryIO, f)
 
