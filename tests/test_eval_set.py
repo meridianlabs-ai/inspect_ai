@@ -971,12 +971,12 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
     assert not (tmp_path / "name").exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
 @pytest.mark.parametrize("referent_exists", [True, False])
 def test_log_dir_file_write_without_a_no_follow_open(
     tmp_path: Path, referent_exists: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(os, "O_NOFOLLOW")
+    # Windows has no such open; elsewhere it is taken away
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
 
     # a new file is made, and a rewrite is of the same file
     target = tmp_path / "made" / "logs.json"
@@ -986,6 +986,11 @@ def test_log_dir_file_write_without_a_no_follow_open(
     assert target.read_bytes() == b"{}" and target.stat().st_ino == inode
     assert [path.name for path in target.parent.iterdir()] == ["logs.json"]
 
+    # another handle that has the file open does not stop the write
+    with open(target, "rb"):
+        write_log_dir_file(str(target), b"[]")
+    assert target.read_bytes() == b"[]" and target.stat().st_ino == inode
+
     log_dir = tmp_path / "logs"
     referent = _link_metadata_file(log_dir, "logs.json", referent_exists)
     with pytest.raises(OSError, match="symbolic link"):
@@ -994,23 +999,30 @@ def test_log_dir_file_write_without_a_no_follow_open(
     assert (log_dir / "logs.json").is_symlink()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
-def test_log_dir_file_write_without_a_no_follow_open_checks_the_open_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delattr(os, "O_NOFOLLOW")
-    log_dir = tmp_path / "logs"
-    target = log_dir / "logs.json"
+def _run_after_open(
+    monkeypatch: pytest.MonkeyPatch, target: Path
+) -> list[Callable[[], object]]:
+    """Run each callable added to the returned list after one open of `target`."""
     real_open = os.open
     after_open: list[Callable[[], object]] = []
 
     def open_then_change(path: Any, flags: int, mode: int = 0o777) -> int:
         fd = real_open(path, flags, mode)
-        if str(path) == str(target) and after_open:
+        if isinstance(path, str) and Path(path) == target and after_open:
             after_open.pop()()
         return fd
 
     monkeypatch.setattr(os, "open", open_then_change)
+    return after_open
+
+
+def test_log_dir_file_write_without_a_no_follow_open_checks_the_open_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    log_dir = tmp_path / "logs"
+    target = log_dir / "logs.json"
+    after_open = _run_after_open(monkeypatch, target)
 
     # the open follows a link, and the link is then swapped for a file
     referent = _link_metadata_file(log_dir, "logs.json", referent_exists=True)
@@ -1022,17 +1034,32 @@ def test_log_dir_file_write_without_a_no_follow_open_checks_the_open_file(
     after_open.append(swap_link_for_file)
     with pytest.raises(OSError, match="replaced"):
         write_log_dir_file(str(target), b"{}")
-    assert target.read_bytes() == b"decoy"
+    assert target.read_bytes() == b"decoy" and not after_open
     _assert_link_not_followed(referent, referent_exists=True)
 
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows does not let an open file be removed"
+)
+def test_log_dir_file_write_without_a_no_follow_open_after_the_name_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+    log_dir = tmp_path / "logs"
+    target = log_dir / "logs.json"
+    after_open = _run_after_open(monkeypatch, target)
+
     # the open is of the file, and the file is then swapped for a link
+    log_dir.mkdir()
+    target.write_bytes(b"old")
+
     def swap_file_for_link() -> None:
         _link_metadata_file(log_dir, "logs.json", referent_exists=True)
 
     after_open.append(swap_file_for_link)
     with pytest.raises(OSError, match="symbolic link"):
         write_log_dir_file(str(target), b"{}")
-    _assert_link_not_followed(referent, referent_exists=True)
+    _assert_link_not_followed(tmp_path / "outside" / "referent", referent_exists=True)
 
     # the name is removed once the file is open
     target.unlink()
@@ -1043,11 +1070,10 @@ def test_log_dir_file_write_without_a_no_follow_open_checks_the_open_file(
     assert not target.exists() and not after_open
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
 def test_log_dir_file_write_without_a_no_follow_open_or_a_file_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(os, "O_NOFOLLOW")
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
     target = tmp_path / "logs.json"
     target.write_bytes(b"old")
     inode = target.stat().st_ino
