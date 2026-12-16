@@ -1,10 +1,4 @@
-# Test harness shell. GitHub only exposes workflow_dispatch for workflows that
-# exist on the default branch, but a dispatch can target any ref — and the
-# targeted ref's version of this file is what runs. This stub exists on main
-# solely to register the workflow; to experiment with action behavior, replace
-# the contents on a feature branch and dispatch against that branch (Web UI or
-# `gh workflow run test.yml --ref <branch>`). Don't merge experiment contents
-# back to main.
+# Scratch: runs the changed test files on a Windows runner. Not for merge.
 name: Workflow Test Harness
 
 on:
@@ -14,7 +8,58 @@ permissions:
   contents: read
 
 jobs:
-  placeholder:
-    runs-on: ubuntu-latest
+  windows-link-tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_SHA: c3f5102c48823ac823e6949c608d5efbe2c788ff
+      CHANGED_TESTS: >-
+        tests/log/test_atomic_write.py
+        tests/view/test_bundle.py
+        tests/log/test_convert.py
+        tests/_cli/test_score.py
+      LINK_TESTS: >-
+        tests/log/test_atomic_write.py
+        tests/view/test_bundle.py
+        tests/log/test_convert.py
     steps:
-      - run: echo "Test harness stub — replace on a branch and dispatch against it."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install
+        run: |
+          python -m pip install uv
+          uv sync --locked --python ${{ matrix.python-version }}
+
+      - name: Changed test files with the fix
+        run: uv run --no-sync pytest -v -rs --color=no -p no:cacheprovider $CHANGED_TESTS
+
+      - name: Eval set file tests with the fix
+        if: always()
+        run: uv run --no-sync pytest -v -rs --color=no -p no:cacheprovider tests/test_eval_set.py -k "link or metadata or log_dir_file or eval_set_id"
+
+      - name: Probe of the rewrite on Windows
+        if: always()
+        run: uv run --no-sync python .github/scratch/windows_probe.py
+
+      - name: Fetch the base commit
+        if: always()
+        run: git fetch --no-tags --depth 1 origin $BASE_SHA
+
+      - name: Baseline, the link tests against the base source (failures expected)
+        if: always()
+        run: |
+          git checkout $BASE_SHA -- src
+          uv run --no-sync pytest -rs --color=no -p no:cacheprovider $LINK_TESTS -k link || echo "baseline failed as expected"
+
+      - name: Baseline, the base's own tests of the same files against the base source
+        if: always()
+        run: |
+          git checkout $BASE_SHA -- src tests
+          uv run --no-sync pytest -rs --color=no -p no:cacheprovider $CHANGED_TESTS || echo "base has failures on Windows"
