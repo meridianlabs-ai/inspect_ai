@@ -1,10 +1,4 @@
-# Test harness shell. GitHub only exposes workflow_dispatch for workflows that
-# exist on the default branch, but a dispatch can target any ref — and the
-# targeted ref's version of this file is what runs. This stub exists on main
-# solely to register the workflow; to experiment with action behavior, replace
-# the contents on a feature branch and dispatch against that branch (Web UI or
-# `gh workflow run test.yml --ref <branch>`). Don't merge experiment contents
-# back to main.
+# Scratch: probes which links a standard Windows user can make. Not for merge.
 name: Workflow Test Harness
 
 on:
@@ -14,7 +8,16 @@ permissions:
   contents: read
 
 jobs:
-  placeholder:
-    runs-on: ubuntu-latest
+  windows-standard-user-links:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
     steps:
-      - run: echo "Test harness stub — replace on a branch and dispatch against it."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: What a standard user can plant at a file name
+        shell: pwsh
+        run: python .github/scratch/windows_links_probe.py
