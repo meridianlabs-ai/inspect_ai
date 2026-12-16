@@ -2,11 +2,13 @@
 
 Docker defaults we could change to make Inspect's Docker sandbox more secure. This follows on from [README.md](README.md). Nothing here has been tested against real evals yet.
 
+**Design philosophy.** Inspect doesn't stop a user from explicitly opting in to something potentially unsafe. If a Compose file sets `privileged: true`, the risk is the user's to take. Inspect blocks only what is unsafe by default or easy to enable by mistake, such as internet access that Compose turns on when `network_mode` is left out, or a read-only Docker socket mount that looks safe but gives control of the host. A block is an error that fails the sample, naming the setting and the opt-in that allows it. Inspect prefers not issue warnings, as a user may not see them and if there's not a clear fix/way to disable warning, they become blind to all warnings.
+
 | Setting | Docker default | Suggested change | What it costs |
 |---|---|---|---|
 | CPU, memory, process count | Unlimited | Set limits on generated services (already in the design doc's Harden row) | A limit set too low makes heavy evals fail |
-| Internet access | On for a task's Compose file unless it sets `network_mode: none` | Require an explicit opt-in | Breaks Compose-based evals that need the internet until they opt in |
-| Docker socket, privileged mode | Allowed | Reject unsafe config, e.g. a Docker socket mount or `privileged: true` | Breaks evals that rely on these until they opt in |
+| Internet access | On for a task's Compose file unless it sets `network_mode: none` | Block unless the Compose file opts in | Breaks Compose-based evals that need the internet until they opt in. Only 27 of 144 inspect_evals Compose files set `network_mode: none` |
+| Docker socket mount | Allowed, even read-only | Block unless the Compose file opts in | Breaks evals that mount it until they opt in. A `:ro` mount passes Inspect's mount check but still gives full control of Docker, i.e. root on the Docker host |
 | `NET_RAW` capability | Granted | Drop it | Breaks `ping` and raw-socket tools, which some cyber evals need |
 | `cap_drop: [ALL]` | 14 capabilities granted | Consider for generated services, after testing | May break `apt`, which needs `SETUID`/`SETGID` to switch to its `_apt` user, and anything that changes file owners |
 | `no-new-privileges` | Off | On for generated services | Stops setuid binaries from gaining privileges, so `sudo` and privilege-escalation challenges stop working. Can't be a blanket default for user Compose files |
